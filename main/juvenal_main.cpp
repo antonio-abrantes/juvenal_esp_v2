@@ -38,6 +38,7 @@
 #include <ctime>
 #include "esp_idf_version.h"
 #include "esp_netif_sntp.h"
+#include "juvenal_events.h"
 
 static_assert(ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(5, 4, 4), "Juvenal requer ESP-IDF 5.4.4");
 
@@ -57,7 +58,10 @@ static constexpr uint32_t VOICE_FRAMES_TO_START = 3;
 static constexpr uint32_t HTTP_TIMEOUT_MS = 12000;
 static const char *TAG = "JUVENAL_HTTP";
 
-enum class Phase : uint8_t { IDLE, AUTO_PREPARING, RECORDING, SENDING, WEB_PREPARING, WEB_READY, WEB_CLOSING, WS_ACTIVE, SETTINGS_SAVING };
+enum class Phase : uint8_t {
+    IDLE, AUTO_PREPARING, RECORDING, SENDING, WEB_PREPARING, WEB_READY, WEB_CLOSING,
+    WS_ACTIVE, SETTINGS_SAVING, NOTIFICATION_PREPARING
+};
 
 static esphome::i2s_audio::I2SAudioMicrophone s_mic;
 static esphome::micro_wake_word::MicroWakeWord s_wake;
@@ -329,6 +333,7 @@ static esp_err_t juvenal_http_event(esp_http_client_event_t *event)
 
 static bool post_wav(size_t sample_count)
 {
+    juvenal_events_yield_to_audio();
     PostTelemetry post;
     char webhook_url[256];
     juvenal_web_get_url(webhook_url, sizeof(webhook_url));
@@ -461,8 +466,8 @@ static void recorder_controller(void *)
         s_last_rms.store(0, std::memory_order_relaxed);
         s_consecutive_voice_frames = 0;
         s_silence_samples = 0;
-        s_phase.store(Phase::IDLE, std::memory_order_release);
         s_wake.resume();
+        s_phase.store(Phase::IDLE, std::memory_order_release);
         // Nao antecipar IDLE visual: preserve animacoes de sucesso/erro da v0.3.
         ESP_LOGI(TAG, "Pronto. Aguardando 'Juvenal' novamente");
     }
@@ -481,8 +486,8 @@ static void on_wake(const std::string &name)
         s_phase.store(Phase::WS_ACTIVE, std::memory_order_release);
         juvenal_face_event(JUVENAL_FACE_WAKE);
         if (!juvenal_ws_wake()) {
-            s_phase.store(Phase::IDLE, std::memory_order_release);
             s_wake.resume();
+            s_phase.store(Phase::IDLE, std::memory_order_release);
             juvenal_face_event(JUVENAL_FACE_ERROR);
         }
         return;
@@ -580,8 +585,8 @@ extern "C" bool juvenal_capture_web_clear(void)
     s_consecutive_voice_frames = 0;
     s_silence_samples = 0;
     s_web_mode.store(false, std::memory_order_release);
-    s_phase.store(Phase::IDLE, std::memory_order_release);
     s_wake.resume();
+    s_phase.store(Phase::IDLE, std::memory_order_release);
     juvenal_face_event(JUVENAL_FACE_IDLE);
     return true;
 }
@@ -598,7 +603,7 @@ extern "C" void juvenal_capture_web_status(char *out, size_t size)
     else if (p == Phase::SENDING) name = "sending";
     else if (p == Phase::WEB_PREPARING || p == Phase::WEB_CLOSING ||
              p == Phase::AUTO_PREPARING) name = "closing";
-    else if (p == Phase::RECORDING || p == Phase::WS_ACTIVE) name = "busy";
+    else if (p == Phase::RECORDING || p == Phase::WS_ACTIVE || p == Phase::NOTIFICATION_PREPARING) name = "busy";
     const size_t count = s_samples.load(std::memory_order_relaxed);
     const bool wifi = s_wifi_events &&
                       ((xEventGroupGetBits(s_wifi_events) & WIFI_READY_BIT) != 0);
@@ -614,7 +619,7 @@ extern "C" void juvenal_capture_web_status(char *out, size_t size)
         "\"last_post_ms\":%lld,\"last_post_bytes\":%u,"
         "\"last_post_error\":\"%s\"}",
         name, static_cast<double>(count) / SAMPLE_RATE,
-        is_manual ? "manual" : (p == Phase::IDLE ? "none" : "wake"),
+        is_manual ? "manual" : ((p == Phase::IDLE || p == Phase::NOTIFICATION_PREPARING) ? "none" : "wake"),
         static_cast<unsigned>(count),
         static_cast<unsigned>(count ? WAV_HEADER_BYTES + count * 2 : 0),
         s_last_rms.load(std::memory_order_relaxed), wifi ? "true" : "false",
@@ -658,8 +663,8 @@ extern "C" void app_main(void)
         !boot_check(juvenal_ws_configured() ? ESP_OK : ESP_ERR_INVALID_ARG, "configuracao WS")) return;
     if (!boot_check(juvenal_ws_init(reinterpret_cast<int16_t *>(s_wav + WAV_HEADER_BYTES),
         MAX_SAMPLES, [](bool success) {
-            s_phase.store(Phase::IDLE, std::memory_order_release);
             s_wake.resume();
+            s_phase.store(Phase::IDLE, std::memory_order_release);
             juvenal_face_event(success ? JUVENAL_FACE_SUCCESS : JUVENAL_FACE_ERROR);
         }), "worker WS")) return;
     if (!boot_check(juvenal_face_neutral_init(), "GC9A01/LVGL")) return;
@@ -698,6 +703,35 @@ extern "C" void app_main(void)
     if (!boot_check(s_mic_sub_id ? ESP_OK : ESP_FAIL, "assinatura PCM")) return;
     s_wake.start();
     if (!boot_check(juvenal_web_start(), "servidor HTTP autenticado")) return;
+    juvenal_events_init(
+        []() -> JuvenalEventState {
+            const Phase phase = s_phase.load(std::memory_order_acquire);
+            switch (phase) {
+                case Phase::IDLE:
+                    return {"idle", s_runtime_ready.load(std::memory_order_acquire)};
+                case Phase::AUTO_PREPARING:
+                case Phase::WS_ACTIVE:
+                    return {"voice", false};
+                case Phase::SETTINGS_SAVING:
+                    return {"settings", false};
+                case Phase::NOTIFICATION_PREPARING:
+                    return {"notification", false};
+                default:
+                    return {"manual", false};
+            }
+        },
+        []() {
+            Phase idle = Phase::IDLE;
+            if (!s_runtime_ready.load(std::memory_order_acquire) ||
+                !s_phase.compare_exchange_strong(idle, Phase::NOTIFICATION_PREPARING,
+                                                 std::memory_order_acq_rel)) return false;
+            s_wake.pause();
+            return true;
+        },
+        []() {
+            s_wake.resume();
+            s_phase.store(Phase::IDLE, std::memory_order_release);
+        });
 
     const int64_t started = esp_timer_get_time();
     bool fatal = false, announced = false, audio_started = false;
@@ -742,6 +776,7 @@ extern "C" void app_main(void)
             juvenal_web_flush_settings();
             s_phase.store(Phase::IDLE, std::memory_order_release);
         }
+        juvenal_events_start_if_enabled();
         vTaskDelay(pdMS_TO_TICKS(200));
     }
 }

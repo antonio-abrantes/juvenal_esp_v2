@@ -18,6 +18,9 @@
 #ifndef JUVENAL_WS_DEVICE_ID
 #define JUVENAL_WS_DEVICE_ID "juvenal"
 #endif
+#ifndef JUVENAL_EVENTS_ENABLED
+#define JUVENAL_EVENTS_ENABLED false
+#endif
 #ifndef JUVENAL_WS_DEVICE_TOKEN
 #define JUVENAL_WS_DEVICE_TOKEN ""
 #endif

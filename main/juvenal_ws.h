@@ -9,4 +9,5 @@ bool juvenal_ws_wake(void);
 void juvenal_ws_on_pcm(const int16_t *samples, size_t count);
 bool juvenal_ws_active(void);
 bool juvenal_ws_configured(void);
+bool juvenal_ws_valid_config(const char *url);
 void juvenal_ws_status(char *output, size_t capacity);

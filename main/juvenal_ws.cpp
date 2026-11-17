@@ -3,6 +3,7 @@
 #include "juvenal_web.h"
 #include "juvenal_face_neutral.h"
 #include "juvenal_speaker.h"
+#include "juvenal_events.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -291,28 +292,11 @@ static bool send(const char *event, cJSON *payload)
     return ok;
 }
 
-static bool configured(const char *url)
-{
-    const char *token = JUVENAL_WS_DEVICE_TOKEN, *device = JUVENAL_WS_DEVICE_ID;
-    if (!juvenal_web_valid_ws_url(url)) return false;
-    const size_t url_length = std::strlen(url);
-    if ((std::strncmp(url, "ws://", 5) && std::strncmp(url, "wss://", 6)) ||
-        url_length < 15 || url_length > 255 || std::strcmp(url + url_length - 7, "/ws/esp") ||
-        std::strchr(url, '?') || std::strchr(url, '#') || std::strchr(url, '@') ||
-        std::strlen(token) < 16 || std::strlen(token) > 128 ||
-        !device[0] || std::strlen(device) > 64) return false;
-    for (const char *p = url; *p; ++p) if (static_cast<unsigned char>(*p) <= 32) return false;
-    for (const char *p = token; *p; ++p)
-        if (static_cast<unsigned char>(*p) <= 32 || static_cast<unsigned char>(*p) >= 127) return false;
-    for (const char *p = device; *p; ++p)
-        if (!std::isalnum(static_cast<unsigned char>(*p)) && *p != '-' && *p != '_') return false;
-    return true;
-}
-
 static void worker(void *)
 {
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        juvenal_events_yield_to_audio();
         fault.store(false); terminal.store(false); terminal_ok.store(false); connected.store(false);
         ready.store(false); stop_input.store(false); closing.store(false);
         client_finished.store(false);
@@ -508,6 +492,24 @@ static void worker(void *)
 }
 }
 
+bool juvenal_ws_valid_config(const char *url)
+{
+    const char *token = JUVENAL_WS_DEVICE_TOKEN, *device = JUVENAL_WS_DEVICE_ID;
+    if (!juvenal_web_valid_ws_url(url)) return false;
+    const size_t url_length = std::strlen(url);
+    if ((std::strncmp(url, "ws://", 5) && std::strncmp(url, "wss://", 6)) ||
+        url_length < 15 || url_length > 255 || std::strcmp(url + url_length - 7, "/ws/esp") ||
+        std::strchr(url, '?') || std::strchr(url, '#') || std::strchr(url, '@') ||
+        std::strlen(token) < 16 || std::strlen(token) > 128 ||
+        !device[0] || std::strlen(device) > 64) return false;
+    for (const char *p = url; *p; ++p) if (static_cast<unsigned char>(*p) <= 32) return false;
+    for (const char *p = token; *p; ++p)
+        if (static_cast<unsigned char>(*p) <= 32 || static_cast<unsigned char>(*p) >= 127) return false;
+    for (const char *p = device; *p; ++p)
+        if (!std::isalnum(static_cast<unsigned char>(*p)) && *p != '-' && *p != '_') return false;
+    return true;
+}
+
 esp_err_t juvenal_ws_init(int16_t *capture_buffer, size_t count, juvenal_ws_done_fn done)
 {
     if (!capture_buffer || count < 320 || !done || task) return ESP_ERR_INVALID_ARG;
@@ -518,7 +520,7 @@ esp_err_t juvenal_ws_init(int16_t *capture_buffer, size_t count, juvenal_ws_done
 bool juvenal_ws_wake(void)
 {
     char url[256]; juvenal_web_get_ws_url(url,sizeof(url));
-    if (!task || !configured(url)) {
+    if (!task || !juvenal_ws_valid_config(url)) {
         ESP_LOGW("JUVENAL_WS", "Configure URL WS no painel/header e identidade/token no arquivo local");
         return false;
     }
@@ -567,7 +569,7 @@ void juvenal_ws_on_pcm(const int16_t *input, size_t count)
 
 bool juvenal_ws_active(void) { return active.load(std::memory_order_acquire); }
 bool juvenal_ws_configured(void) {
-    char url[256]; juvenal_web_get_ws_url(url,sizeof(url)); return configured(url);
+    char url[256]; juvenal_web_get_ws_url(url,sizeof(url)); return juvenal_ws_valid_config(url);
 }
 
 void juvenal_ws_status(char *output, size_t size)

@@ -15,6 +15,7 @@ button.secondary{background:#254652;color:#e8f9fb}button.danger{background:#7834
 #notice{min-height:25px;white-space:pre-wrap;overflow-wrap:anywhere;color:#aee7c9}
 .details{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:14px 0}.details>div{background:#102c36;border:1px solid #214858;border-radius:10px;padding:11px}.details strong{display:block;font-size:.83rem;color:#92c5c8;margin-bottom:4px}.details span{font-size:.95rem;font-variant-numeric:tabular-nums;word-break:break-word}
 .pill{border:1px solid #295667;padding:5px 9px;border-radius:99px;font-size:.8rem;color:#c3e6e3}
+#eventsEnabled{width:auto}
 </style>
 </head>
 <body><div class="wrap">
@@ -28,6 +29,10 @@ button.secondary{background:#254652;color:#e8f9fb}button.danger{background:#7834
 <input id="wsUrl" type="text" maxlength="255" spellcheck="false" placeholder="ws://IP_DO_SERVIDOR:8000/ws/esp">
 <div class="row"><button id="saveWs">Salvar servidor</button><button id="resetWs" class="secondary">Usar padrão do firmware</button><span id="wsSaved" class="pill">Consultando...</span></div>
 <p id="wsDefault"></p><p>Use ws:// na LAN ou wss:// com certificado válido. O caminho deve terminar em /ws/esp. A alteração vale na próxima conversa; aguarde “Salvo no ESP32” antes de reiniciar. Identidade e token permanecem no firmware, fora da URL.</p></section>
+<section class="card"><h2>Eventos do servidor</h2>
+<label for="eventsEnabled"><input id="eventsEnabled" type="checkbox" disabled> Ativar controle de eventos em espera</label>
+<div class="row"><button id="saveEvents" disabled>Salvar eventos</button><span id="eventsSaved" class="pill">Consultando...</span></div>
+<p id="eventsState">Consultando controle de eventos...</p></section>
 <section class="card"><h2>Volume do alto-falante</h2>
 <label for="volume">Saída no ESP32: <output id="volumeValue" for="volume">100%</output></label>
 <input id="volume" type="range" min="0" max="100" step="1" value="100">
@@ -57,6 +62,7 @@ button.secondary{background:#254652;color:#e8f9fb}button.danger{background:#7834
 const $=id=>document.getElementById(id);
 let volumeDirty=false, volumeSaving=false, wsSaving=false;
 let wsPollAt=0;
+let eventsPolling=false, eventsSaving=false;
 let phase='idle', lastBlobUrl=null, busy=false, polling=false, lastPostSequence=null;
 const api=async(path,method='GET',data=null)=>{
  const opt={method,cache:'no-store',headers:{'X-Juvenal-UI':'1'}};
@@ -71,6 +77,38 @@ function controls(){
  $('start').disabled=busy||phase!=='idle';$('stop').disabled=busy||phase!=='recording';
  $('preview').disabled=busy||phase!=='ready';$('download').disabled=busy||phase!=='ready';$('send').disabled=busy||phase!=='ready';
  $('clear').disabled=busy||phase!=='ready';$('save').disabled=busy;
+}
+async function pollEvents(){
+ if(eventsPolling||eventsSaving)return;
+ eventsPolling=true;
+ try{
+  const cfg=await api('/api/events');
+  if(eventsSaving)return;
+  const enabled=$('eventsEnabled');
+  if(!enabled.dataset.dirty)enabled.checked=cfg.enabled;
+  enabled.disabled=false;
+  $('saveEvents').disabled=false;
+  $('eventsSaved').textContent=enabled.dataset.dirty?'Ajuste ainda não aplicado':
+   cfg.save_failed?'Falha ao salvar na NVS':cfg.persisted?'Salvo no ESP32':'Aplicado, aguardando salvar';
+  const controlNames={disabled:'Desativado',waiting:'Aguardando rede ou servidor',busy:'Dispositivo ocupado',
+   connecting:'Conectando',online:'Conectado',reserved:'Evento reservado',
+   missing_config:'Configure a URL e as credenciais WS',waiting_clock:'Aguardando relógio TLS',
+   unavailable:'Controle indisponível'};
+  const results={none:'Aguardando oferta',control_confirmed:'Reserva confirmada',expired:'Reserva expirada',
+   busy:'Dispositivo ocupado',not_ready:'Dispositivo indisponível',unsupported:'Expressão indisponível',
+   control_timeout:'Tempo de resposta esgotado',control_disconnected:'Conexão encerrada',
+   control_no_memory:'Memória insuficiente'};
+  $('eventsState').textContent=controlNames[cfg.control]||cfg.control;
+  if(cfg.enabled)$('eventsState').textContent+=' · '+(results[cfg.last_result]||cfg.last_result)+
+   ' · '+(cfg.speaker_available?'Alto-falante disponível':'Alto-falante indisponível');
+ }catch(e){
+  if(!eventsSaving){
+   $('eventsEnabled').disabled=true;
+   $('saveEvents').disabled=true;
+   $('eventsSaved').textContent='';
+   $('eventsState').textContent='Controle de eventos indisponível';
+  }
+ }finally{eventsPolling=false}
 }
 async function poll(){
  if(polling)return;
@@ -120,6 +158,21 @@ const act=async(path,data=null)=>{busy=true;controls();try{
  }
 }catch(e){note('Erro: '+e.message)}finally{busy=false;await poll()}}
 $('volume').oninput=()=>{volumeDirty=true;$('volumeValue').textContent=$('volume').value+'%';$('volumeSaved').textContent='Ajuste ainda não aplicado'};
+$('eventsEnabled').onchange=()=>{
+ $('eventsEnabled').dataset.dirty='1';$('eventsSaved').textContent='Ajuste ainda não aplicado';
+};
+$('saveEvents').onclick=async()=>{
+ const enabled=$('eventsEnabled').checked;
+ eventsSaving=true;$('saveEvents').disabled=true;$('eventsEnabled').disabled=true;
+ try{
+  const result=await api('/api/events','POST',{enabled});
+  delete $('eventsEnabled').dataset.dirty;note(result.message);
+ }catch(e){note('Falha ao salvar eventos: '+e.message)}
+ finally{
+  eventsSaving=false;$('saveEvents').disabled=false;$('eventsEnabled').disabled=false;
+  await pollEvents();
+ }
+};
 $('applyVolume').onclick=async()=>{
  if(volumeSaving)return;
  const selected=Number($('volume').value);
@@ -160,4 +213,5 @@ async function init(){try{
  $('wsDefault').textContent='Padrão compilado: '+(server.default_url||'não configurado');
 }catch(e){note(e.message)}await poll()}
 init();setInterval(()=>{if(!busy)poll()},500);
+pollEvents();setInterval(()=>{if(!busy)pollEvents()},2000);
 </script></body></html>
