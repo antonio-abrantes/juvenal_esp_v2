@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 esp_err_t juvenal_speaker_init(void);
+/* Capacidade em repouso. available() exige um canal I2S inicializado. */
+bool juvenal_speaker_configured(void);
 bool juvenal_speaker_available(void);
 bool juvenal_speaker_begin(void);
 bool juvenal_speaker_push(const uint8_t *pcm, size_t bytes);

@@ -60,7 +60,7 @@ static const char *TAG = "JUVENAL_HTTP";
 
 enum class Phase : uint8_t {
     IDLE, AUTO_PREPARING, RECORDING, SENDING, WEB_PREPARING, WEB_READY, WEB_CLOSING,
-    WS_ACTIVE, SETTINGS_SAVING, NOTIFICATION_PREPARING
+    WS_ACTIVE, SETTINGS_SAVING, NOTIFICATION_PREPARING, NOTIFICATION_ACTIVE
 };
 
 static esphome::i2s_audio::I2SAudioMicrophone s_mic;
@@ -597,13 +597,14 @@ extern "C" void juvenal_capture_web_status(char *out, size_t size)
         s_web_last_access_us.store(esp_timer_get_time(), std::memory_order_release);
     const Phase p = s_phase.load(std::memory_order_acquire);
     const bool is_manual = s_web_mode.load(std::memory_order_acquire);
+    const bool notification = p == Phase::NOTIFICATION_PREPARING || p == Phase::NOTIFICATION_ACTIVE;
     const char *name = "idle";
     if (p == Phase::RECORDING && is_manual) name = "recording";
     else if (p == Phase::WEB_READY) name = "ready";
     else if (p == Phase::SENDING) name = "sending";
     else if (p == Phase::WEB_PREPARING || p == Phase::WEB_CLOSING ||
              p == Phase::AUTO_PREPARING) name = "closing";
-    else if (p == Phase::RECORDING || p == Phase::WS_ACTIVE || p == Phase::NOTIFICATION_PREPARING) name = "busy";
+    else if (p == Phase::RECORDING || p == Phase::WS_ACTIVE || notification) name = "busy";
     const size_t count = s_samples.load(std::memory_order_relaxed);
     const bool wifi = s_wifi_events &&
                       ((xEventGroupGetBits(s_wifi_events) & WIFI_READY_BIT) != 0);
@@ -619,7 +620,7 @@ extern "C" void juvenal_capture_web_status(char *out, size_t size)
         "\"last_post_ms\":%lld,\"last_post_bytes\":%u,"
         "\"last_post_error\":\"%s\"}",
         name, static_cast<double>(count) / SAMPLE_RATE,
-        is_manual ? "manual" : ((p == Phase::IDLE || p == Phase::NOTIFICATION_PREPARING) ? "none" : "wake"),
+        is_manual ? "manual" : ((p == Phase::IDLE || notification) ? "none" : "wake"),
         static_cast<unsigned>(count),
         static_cast<unsigned>(count ? WAV_HEADER_BYTES + count * 2 : 0),
         s_last_rms.load(std::memory_order_relaxed), wifi ? "true" : "false",
@@ -715,6 +716,7 @@ extern "C" void app_main(void)
                 case Phase::SETTINGS_SAVING:
                     return {"settings", false};
                 case Phase::NOTIFICATION_PREPARING:
+                case Phase::NOTIFICATION_ACTIVE:
                     return {"notification", false};
                 default:
                     return {"manual", false};
@@ -727,6 +729,9 @@ extern "C" void app_main(void)
                                                  std::memory_order_acq_rel)) return false;
             s_wake.pause();
             return true;
+        },
+        []() {
+            s_phase.store(Phase::NOTIFICATION_ACTIVE, std::memory_order_release);
         },
         []() {
             s_wake.resume();

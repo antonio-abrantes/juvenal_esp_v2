@@ -5,7 +5,7 @@ struct JuvenalEventState {
     bool can_connect;
 };
 
-void juvenal_events_init(JuvenalEventState (*state)(), bool (*reserve)(), void (*release)());
+void juvenal_events_init(JuvenalEventState (*state)(), bool (*reserve)(), void (*activate)(), void (*release)());
 void juvenal_events_start_if_enabled();
 void juvenal_events_yield_to_audio();
 const char *juvenal_events_status();

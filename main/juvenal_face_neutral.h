@@ -24,6 +24,14 @@ esp_err_t juvenal_face_neutral_init(void);
 void juvenal_face_event(juvenal_face_event_t event);
 /* Seguro chamar da task I2S para despertar apenas quando dormindo. */
 bool juvenal_face_is_sleeping(void);
+#define JUVENAL_FACE_SLEEP_TIMEOUT_MAX_SECONDS 86400U
+bool juvenal_face_set_sleep_timeout(unsigned seconds);
+unsigned juvenal_face_get_sleep_timeout(void);
+/* Expressoes pedidas por eventos, independentes do estado operacional e do LED. */
+const char *juvenal_face_expression_name(unsigned index);
+int juvenal_face_expression_id(const char *name);
+void juvenal_face_expression_set(int index, bool visual_only);
+bool juvenal_face_expression_presented(void);
 
 #ifdef __cplusplus
 }

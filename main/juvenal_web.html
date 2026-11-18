@@ -38,6 +38,11 @@ button.secondary{background:#254652;color:#e8f9fb}button.danger{background:#7834
 <input id="volume" type="range" min="0" max="100" step="1" value="100">
 <div class="row"><button id="applyVolume">Aplicar volume</button><span id="volumeSaved" class="pill">Consultando...</span></div>
 <p>0% silencia o MAX98357A; 100% mantém o nível original. O ajuste atua somente na saída do ESP32. É aplicado durante a reprodução e salvo após a interação, sem escrever na flash enquanto o áudio toca.</p></section>
+<section class="card"><h2>Repouso do rosto</h2>
+<label for="sleepTimeout">Tempo em espera antes de dormir (segundos)</label>
+<input id="sleepTimeout" type="number" min="1" max="86400" step="1" required disabled>
+<div class="row"><button id="saveSleepTimeout" disabled>Salvar tempo de repouso</button><span id="sleepTimeoutSaved" class="pill">Consultando...</span></div>
+</section>
 <section class="card"><h2>Teste do microfone</h2><p>Grave até 6 segundos, pare antes se quiser, ouça no navegador e envie o mesmo WAV para o webhook configurado.</p>
 <div class="row"><button id="start">● Gravar</button><button id="stop" class="secondary" disabled>■ Parar</button><span id="status">Consultando...</span></div>
 <audio id="player" controls preload="none" style="display:none"></audio>
@@ -61,6 +66,7 @@ button.secondary{background:#254652;color:#e8f9fb}button.danger{background:#7834
 <script>
 const $=id=>document.getElementById(id);
 let volumeDirty=false, volumeSaving=false, wsSaving=false;
+let sleepTimeoutDirty=false, sleepTimeoutSaving=false;
 let wsPollAt=0;
 let eventsPolling=false, eventsSaving=false;
 let phase='idle', lastBlobUrl=null, busy=false, polling=false, lastPostSequence=null;
@@ -91,13 +97,14 @@ async function pollEvents(){
   $('eventsSaved').textContent=enabled.dataset.dirty?'Ajuste ainda não aplicado':
    cfg.save_failed?'Falha ao salvar na NVS':cfg.persisted?'Salvo no ESP32':'Aplicado, aguardando salvar';
   const controlNames={disabled:'Desativado',waiting:'Aguardando rede ou servidor',busy:'Dispositivo ocupado',
-   connecting:'Conectando',online:'Conectado',reserved:'Evento reservado',
+   connecting:'Conectando',online:'Conectado',reserved:'Evento reservado',playing:'Reproduzindo aviso',
    missing_config:'Configure a URL e as credenciais WS',waiting_clock:'Aguardando relógio TLS',
    unavailable:'Controle indisponível'};
   const results={none:'Aguardando oferta',control_confirmed:'Reserva confirmada',expired:'Reserva expirada',
    busy:'Dispositivo ocupado',not_ready:'Dispositivo indisponível',unsupported:'Expressão indisponível',
    control_timeout:'Tempo de resposta esgotado',control_disconnected:'Conexão encerrada',
-   control_no_memory:'Memória insuficiente'};
+   control_no_memory:'Memória insuficiente',played:'Aviso reproduzido',completed:'Reação exibida',
+   notification_failed:'Aviso não confirmado',reaction_failed:'Reação não exibida'};
   $('eventsState').textContent=controlNames[cfg.control]||cfg.control;
   if(cfg.enabled)$('eventsState').textContent+=' · '+(results[cfg.last_result]||cfg.last_result)+
    ' · '+(cfg.speaker_available?'Alto-falante disponível':'Alto-falante indisponível');
@@ -127,6 +134,13 @@ async function poll(){
    $('volume').value=r.volume;$('volumeValue').textContent=r.volume+'%';
   }
   $('volumeSaved').textContent=volumeDirty?'Ajuste ainda não aplicado':r.volume_saved?'Salvo no ESP32':'Aplicado; aguardando salvar';
+   if(Number.isInteger(r.sleep_timeout_seconds)&&!sleepTimeoutSaving){
+    if(!sleepTimeoutDirty)$('sleepTimeout').value=r.sleep_timeout_seconds;
+    $('sleepTimeout').disabled=false;
+    $('saveSleepTimeout').disabled=false;
+    $('sleepTimeoutSaved').textContent=sleepTimeoutDirty?'Ajuste ainda não aplicado':
+     r.sleep_timeout_saved?'Salvo no ESP32':'Aplicado; aguardando salvar';
+   }
   $('wifiStatus').textContent=r.wifi_connected?'Conectado':'Desconectado';
   $('micStatus').textContent=`${r.capture_mode||'none'} · RMS ${r.rms||0}`;
   $('wavStatus').textContent=`${r.samples||0} amostras · ${r.wav_bytes||0} bytes`;
@@ -184,6 +198,28 @@ $('applyVolume').onclick=async()=>{
  finally{volumeSaving=false;$('applyVolume').disabled=false;$('volume').disabled=false;await poll()}
 };
 $('save').onclick=()=>act('/api/config', {url:$('url').value.trim()});
+$('sleepTimeout').oninput=()=>{
+ sleepTimeoutDirty=true;
+ $('sleepTimeoutSaved').textContent='Ajuste ainda não aplicado';
+};
+$('saveSleepTimeout').onclick=async()=>{
+ const input=$('sleepTimeout');
+ if(sleepTimeoutSaving||!input.reportValidity())return;
+ sleepTimeoutSaving=true;
+ input.disabled=true;
+ $('saveSleepTimeout').disabled=true;
+ try{
+  const result=await api('/api/config','POST',{sleep_timeout_seconds:input.valueAsNumber});
+  sleepTimeoutDirty=false;
+  note(result.message);
+ }catch(e){note('Falha ao ajustar repouso: '+e.message)}
+ finally{
+  sleepTimeoutSaving=false;
+  input.disabled=false;
+  $('saveSleepTimeout').disabled=false;
+  await poll();
+ }
+};
 async function saveWs(value){
  if(wsSaving)return;
  wsSaving=true;$('saveWs').disabled=true;$('resetWs').disabled=true;

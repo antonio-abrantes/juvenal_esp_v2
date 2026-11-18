@@ -58,6 +58,12 @@ No IP do último log, abra [o painel do ESP](http://192.168.100.50/), porta80, u
 
 O controle Volume do alto-falante permite0–100% (0=mudo;100=PCM original). Aplica durante reprodução e salva na NVS entre interações; aguarde a indicação Salvo no ESP32 antes de reiniciar para preservar o último ajuste. Não muda ganho do microfone. A boca usa o nível do PCM após volume, publicado quando o descritor DMA termina; LVGL atualiza localmente a cada50ms, sem chamada ao LLM. Silêncio/mute fecha a boca; término/cancelamento restaura a pose. O usuário confirmou os LEDs de inicialização e a boca na placa; volume e persistência ainda não receberam aceite específico.
 
+### Repouso do rosto
+
+O rosto entra em repouso após **270 segundos (4 min 30 s)** em espera por padrão. No painel local, abra **Repouso do rosto**, informe um valor inteiro de 1 a 86.400 segundos e clique em **Salvar tempo de repouso**. O novo tempo começa a contar se o Juvenal estiver em espera. Aguarde **Salvo no ESP32** antes de reiniciar para manter o ajuste. Depois da primeira instalação deste firmware, o painel permite alterar o tempo sem recompilar.
+
+O log serial `Repouso visual iniciado` informa o tempo real de espera e o limite aplicado. A expressão `sleepy` enviada por um evento pode aparecer antes do repouso automático. A wake word continua ativa em repouso e a inatividade da conversa continua sob controle do servidor.
+
 ### Alterar o servidor pelo painel
 
 No painel local autenticado, a seção **Servidor de voz — WebSocket** permite salvar `ws://IP:8000/ws/esp` ou `wss://DOMINIO/ws/esp`. A URL não pode conter usuário, senha, token, query ou fragmento. Identidade/token continuam nos headers privados já configurados. A credencial do dispositivo deve corresponder no servidor de destino; trocar apenas a URL não cria outra credencial.

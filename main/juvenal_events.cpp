@@ -1,5 +1,6 @@
 #include "juvenal_events.h"
 #include "juvenal_config.h"
+#include "juvenal_face_neutral.h"
 #include "juvenal_speaker.h"
 #include "juvenal_web.h"
 #include "juvenal_ws.h"
@@ -45,13 +46,25 @@ struct Connection {
 struct Reservation {
     char job[33]{}, offer[33]{};
     int64_t deadline = 0;
+    int64_t visible_until = 0;
+    int expression = -1;
+    bool audio = false, proceed = false;
 };
 
 std::atomic<SemaphoreHandle_t> connection_lock{nullptr};
 JuvenalEventState (*get_state)();
 bool (*reserve_phase)();
+void (*activate_phase)();
 void (*release_phase)();
 std::atomic<const char *> status{"unavailable"}, last_result{"none"};
+char recent_jobs[8][33]{};
+unsigned next_recent;
+
+void remember(const char *job)
+{
+    std::strcpy(recent_jobs[next_recent], job);
+    next_recent = (next_recent + 1) % (sizeof(recent_jobs) / sizeof(recent_jobs[0]));
+}
 
 void on_socket(void *context, esp_event_base_t, int32_t id, void *argument)
 {
@@ -137,18 +150,35 @@ bool hex_id(const char *value)
 
 bool send(esp_websocket_client_handle_t client, const char *event, const char *payload)
 {
-    char message[512];
+    char message[768];
     const int size = std::snprintf(message, sizeof(message),
         "{\"protocol_version\":1,\"event\":\"%s\",\"payload\":%s}", event, payload);
     return size > 0 && static_cast<size_t>(size) < sizeof(message) &&
         esp_websocket_client_send_text(client, message, size, pdMS_TO_TICKS(500)) == size;
 }
 
+bool send_hello(esp_websocket_client_handle_t client)
+{
+    char payload[600];
+    size_t used = std::snprintf(payload, sizeof(payload),
+        "{\"device_id\":\"%s\",\"notifications\":true,\"playback\":%s,"
+        "\"playback_buffer_bytes\":16384,\"expressions\":[",
+        JUVENAL_WS_DEVICE_ID, juvenal_speaker_configured() ? "true" : "false");
+    for (unsigned i = 0; const char *name = juvenal_face_expression_name(i); ++i) {
+        if (used >= sizeof(payload)) return false;
+        used += std::snprintf(payload + used, sizeof(payload) - used, "%s\"%s\"", i ? "," : "", name);
+    }
+    constexpr char end[] = "],\"default_expression\":\"neutral\"}";
+    if (used + sizeof(end) > sizeof(payload)) return false;
+    std::memcpy(payload + used, end, sizeof(end));
+    return send(client, "device.hello", payload);
+}
+
 bool send_status(esp_websocket_client_handle_t client, const char *phase)
 {
     char payload[96];
     std::snprintf(payload, sizeof(payload), "{\"state\":\"%s\",\"speaker_available\":%s}",
-                  phase, juvenal_speaker_available() ? "true" : "false");
+                  phase, juvenal_speaker_configured() ? "true" : "false");
     return send(client, "device.status", payload);
 }
 
@@ -165,10 +195,19 @@ bool accept_offer(esp_websocket_client_handle_t client, const cJSON *payload, Re
 
     const int64_t deadline = esp_timer_get_time() + std::min(OFFER_MS, remaining) * 1000LL;
     const char *reason = nullptr;
-    if (std::strcmp(expression, "neutral")) reason = "unsupported";
+    const int expression_id = juvenal_face_expression_id(expression);
+    if (expression_id < 0) reason = "unsupported";
     else if (!juvenal_web_events_enabled() || !get_state().can_connect ||
-             (notification && !juvenal_speaker_available())) reason = "not_ready";
-    else if (!reserve_phase()) reason = "busy";
+             (notification && !juvenal_speaker_configured())) reason = "not_ready";
+    else {
+        for (const auto &recent : recent_jobs) {
+            if (!std::strcmp(job, recent)) {
+                reason = "not_ready";
+                break;
+            }
+        }
+        if (!reason && !reserve_phase()) reason = "busy";
+    }
     char reply[128];
     if (reason) {
         last_result.store(reason);
@@ -179,6 +218,8 @@ bool accept_offer(esp_websocket_client_handle_t client, const cJSON *payload, Re
     std::strcpy(reservation.job, job);
     std::strcpy(reservation.offer, offer);
     reservation.deadline = deadline;
+    reservation.expression = expression_id;
+    reservation.audio = notification;
     status.store("reserved");
     std::snprintf(reply, sizeof(reply), "{\"job_id\":\"%s\",\"offer_id\":\"%s\"}", job, offer);
     return send_status(client, "notification") && send(client, "notification.accepted", reply);
@@ -214,13 +255,27 @@ bool handle(esp_websocket_client_handle_t client, const cJSON *root, bool &ready
         return send(client, "control.pong", reply);
     }
     if (!std::strcmp(event, "notification.offer")) return accept_offer(client, payload, reservation);
+    if (!std::strcmp(event, "notification.proceed")) {
+        if (!keys(payload, {"job_id", "offer_id"}) || !reservation.deadline || reservation.proceed ||
+            std::strcmp(string(payload, "job_id"), reservation.job) ||
+            std::strcmp(string(payload, "offer_id"), reservation.offer)) return false;
+        reservation.proceed = true;
+        if (!reservation.audio) {
+            activate_phase();
+            remember(reservation.job);
+            juvenal_face_expression_set(reservation.expression, true);
+            reservation.deadline = esp_timer_get_time() + 4 * SECOND;
+        }
+        return true;
+    }
     if (std::strcmp(event, "notification.release") ||
-        !keys(payload, {"job_id", "offer_id", "result"}) || !reservation.deadline ||
+        !keys(payload, {"job_id", "offer_id", "result"}) || !reservation.deadline || reservation.proceed ||
         std::strcmp(string(payload, "job_id"), reservation.job) ||
         std::strcmp(string(payload, "offer_id"), reservation.offer)) return false;
     const char *result = string(payload, "result");
     if (!std::strcmp(result, "control_confirmed")) last_result.store("control_confirmed");
     else if (!std::strcmp(result, "expired")) last_result.store("expired");
+    else if (!std::strcmp(result, "deferred")) last_result.store("busy");
     else return false;
     reservation.deadline = 0;
     release_phase();
@@ -228,16 +283,35 @@ bool handle(esp_websocket_client_handle_t client, const cJSON *root, bool &ready
     return send_status(client, get_state().phase);
 }
 
-bool run(const char *base, bool tls)
+bool poll_reaction(esp_websocket_client_handle_t client, Reservation &reservation, int64_t now)
+{
+    if (!reservation.proceed || reservation.audio) return true;
+    if (!reservation.visible_until && juvenal_face_expression_presented())
+        reservation.visible_until = now + 2 * SECOND;
+    const bool completed = reservation.visible_until && now >= reservation.visible_until;
+    if (!completed && now < reservation.deadline) return true;
+    char reply[128];
+    std::snprintf(reply, sizeof(reply), "{\"job_id\":\"%s\",\"offer_id\":\"%s\",\"result\":\"%s\"}",
+                  reservation.job, reservation.offer, completed ? "completed" : "failed");
+    juvenal_face_expression_set(-1, false);
+    reservation = {};
+    release_phase();
+    last_result.store(completed ? "completed" : "reaction_failed");
+    status.store("online");
+    return send(client, "notification.finished", reply) && send_status(client, get_state().phase);
+}
+
+bool run(const char *base, bool tls, Reservation &reservation)
 {
     auto *socket = new (std::nothrow) Connection;
     if (!socket) {
         last_result.store("control_no_memory");
         return false;
     }
-    char url[264], authorization[180];
+    char url[264], authorization[224];
     std::snprintf(url, sizeof(url), "%s/control", base);
-    std::snprintf(authorization, sizeof(authorization), "Authorization: Bearer %s\r\n", JUVENAL_WS_DEVICE_TOKEN);
+    std::snprintf(authorization, sizeof(authorization),
+                  "Authorization: Bearer %s\r\nX-Juvenal-Events-Delivery: 1\r\n", JUVENAL_WS_DEVICE_TOKEN);
     esp_websocket_client_config_t config = {};
     config.uri = url;
     config.headers = authorization;
@@ -249,7 +323,6 @@ bool run(const char *base, bool tls)
     config.task_stack = 6144;
     if (tls) config.crt_bundle_attach = esp_crt_bundle_attach;
     auto client = esp_websocket_client_init(&config);
-    Reservation reservation;
     bool ready = false;
     if (client && esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY, on_socket, socket) == ESP_OK &&
         esp_websocket_client_start(client) == ESP_OK) {
@@ -258,15 +331,16 @@ bool run(const char *base, bool tls)
         int64_t last_heartbeat = 0;
         int last_ping = 0;
         bool hello = false;
-        while (!socket->failed.load()) {
+        while (!socket->failed.load() && !(reservation.proceed && reservation.audio)) {
             char effective[256];
             juvenal_web_get_ws_url(effective, sizeof(effective));
             const auto state = get_state();
-            if (!juvenal_web_events_enabled() || std::strcmp(base, effective) ||
+            if ((!reservation.proceed && (!juvenal_web_events_enabled() || std::strcmp(base, effective))) ||
                 (!state.can_connect && !(reservation.deadline && !std::strcmp(state.phase, "notification")))) {
                 break;
             }
             const int64_t now = esp_timer_get_time();
+            if (!poll_reaction(client, reservation, now)) break;
             if ((!ready && now >= connect_deadline) ||
                 (ready && now - last_heartbeat >= 3 * HEARTBEAT_SECONDS * SECOND) ||
                 (reservation.deadline && now >= reservation.deadline)) {
@@ -274,12 +348,7 @@ bool run(const char *base, bool tls)
                 break;
             }
             if (!hello && socket->connected.load()) {
-                char payload[240];
-                std::snprintf(payload, sizeof(payload),
-                    "{\"device_id\":\"%s\",\"notifications\":true,\"playback\":%s,"
-                    "\"playback_buffer_bytes\":16384,\"expressions\":[\"neutral\"],\"default_expression\":\"neutral\"}",
-                    JUVENAL_WS_DEVICE_ID, juvenal_speaker_available() ? "true" : "false");
-                if (!send(client, "device.hello", payload)) {
+                if (!send_hello(client)) {
                     last_result.store("control_send_failed");
                     break;
                 }
@@ -305,7 +374,10 @@ bool run(const char *base, bool tls)
     } else {
         last_result.store("control_open_failed");
     }
-    if (reservation.deadline) release_phase();
+    if (reservation.deadline && !(reservation.proceed && reservation.audio)) {
+        if (reservation.proceed) juvenal_face_expression_set(-1, false);
+        release_phase();
+    }
     // Evita um handshake de fechamento quando a voz ou o WAV já assumiram o dispositivo.
     if (client && socket->connected.load() && !socket->failed.load() && get_state().can_connect)
         esp_websocket_client_close(client, pdMS_TO_TICKS(100));
@@ -354,9 +426,22 @@ void worker(void *argument)
         }
         if (esp_timer_get_time() < retry_at) continue;
         xSemaphoreTake(lock, portMAX_DELAY);
+        Reservation reservation;
         bool ready = false;
-        if (juvenal_web_events_enabled() && get_state().can_connect) ready = run(base, tls);
+        if (juvenal_web_events_enabled() && get_state().can_connect) ready = run(base, tls, reservation);
         xSemaphoreGive(lock);
+        if (reservation.proceed && reservation.audio) {
+            activate_phase();
+            status.store("playing");
+            bool played = false;
+            if (juvenal_ws_notify(base, reservation.job, reservation.offer, reservation.expression)) {
+                while (juvenal_ws_active()) vTaskDelay(pdMS_TO_TICKS(50));
+                if (juvenal_ws_notification_started()) remember(reservation.job);
+                played = juvenal_ws_notification_played();
+            }
+            last_result.store(played ? "played" : "notification_failed");
+            release_phase();
+        }
         status.store("waiting");
         if (ready) backoff = 1;
         retry_at = esp_timer_get_time() + backoff * SECOND + esp_random() % 250000;
@@ -365,10 +450,11 @@ void worker(void *argument)
 }
 }
 
-void juvenal_events_init(JuvenalEventState (*state)(), bool (*reserve)(), void (*release)())
+void juvenal_events_init(JuvenalEventState (*state)(), bool (*reserve)(), void (*activate)(), void (*release)())
 {
     get_state = state;
     reserve_phase = reserve;
+    activate_phase = activate;
     release_phase = release;
     status.store(juvenal_web_events_enabled() ? "waiting" : "disabled");
 }

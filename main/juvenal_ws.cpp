@@ -41,7 +41,12 @@ static TaskHandle_t task;
 static esp_websocket_client_handle_t client;
 static portMUX_TYPE ids_mux = portMUX_INITIALIZER_UNLOCKED;
 static char session_id[33], turn_id[33], last_error[64];
-static char session_url[256];
+static char session_url[264];
+static bool notification_mode;
+static char notification_job[33], notification_offer[33];
+static int notification_expression;
+static std::atomic<bool> notification_ready{false}, notification_ack{false}, notification_played{false};
+static std::atomic<bool> notification_started{false};
 static char incoming[8193];
 static size_t incoming_used, frame_used, frame_length;
 static int message_opcode;
@@ -135,7 +140,27 @@ static void control(const char *text, size_t size)
     if (!unique(root) || !unique(payload) || !number(root, "protocol_version", 1) || !event) {
         cJSON_Delete(root); fail("invalid_envelope"); return;
     }
-    if (!std::strcmp(event, "session.error")) {
+    if (notification_mode && !std::strcmp(event, "notification.error")) {
+        fail("server_notification_error");
+    } else if (notification_mode && !std::strcmp(event, "notification.ready")) {
+        const char *sid = string(root, "session_id"), *tid = string(root, "turn_id");
+        const char *job = string(payload, "job_id"), *offer = string(payload, "offer_id");
+        if (notification_ready.load() || stage.load() != Stage::CONNECTING || !pcm_format(payload) ||
+            !identifier(sid, 32) || !identifier(tid, 32) || !job || !offer ||
+            std::strcmp(job, notification_job) || std::strcmp(offer, notification_offer)) {
+            fail("invalid_notification_ready");
+        } else {
+            portENTER_CRITICAL(&ids_mux);
+            std::strcpy(session_id, sid);
+            std::strcpy(turn_id, tid);
+            portEXIT_CRITICAL(&ids_mux);
+            stage.store(Stage::PROCESSING);
+            notification_ready.store(true, std::memory_order_release);
+        }
+    } else if (notification_mode && std::strcmp(event, "output.start") &&
+               std::strcmp(event, "output.end") && std::strcmp(event, "notification.end")) {
+        fail("unexpected_notification_event");
+    } else if (!std::strcmp(event, "session.error")) {
         fail("server_session_error");
     } else if (!std::strcmp(event, "session.ready")) {
         const char *sid = string(root, "session_id"), *tid = string(root, "turn_id");
@@ -179,10 +204,17 @@ static void control(const char *text, size_t size)
             stop_input.store(true, std::memory_order_release);
         }
     } else if (!std::strcmp(event, "output.start")) {
-        if (!input_ended.load() || output_live.load() || !pcm_format(payload) ||
+        const bool output_allowed = notification_mode
+            ? notification_ready.load() && !notification_ack.load()
+            : input_ended.load();
+        if (!output_allowed || output_live.load() || !pcm_format(payload) ||
             !number(payload, "block_samples", 320) || !number(payload, "block_bytes", 640) ||
             !juvenal_speaker_begin()) fail("invalid_output_start");
         else {
+            if (notification_mode) {
+                notification_started.store(true);
+                juvenal_face_expression_set(notification_expression, false);
+            }
             output_live.store(true, std::memory_order_release);
             stage.store(Stage::PLAYBACK, std::memory_order_release);
         }
@@ -197,6 +229,14 @@ static void control(const char *text, size_t size)
             const uint32_t total = static_cast<uint32_t>(bytes->valuedouble);
             output_bytes.store(total, std::memory_order_release);
             if (!juvenal_speaker_end(total)) fail("invalid_output_end");
+        }
+    } else if (notification_mode && !std::strcmp(event, "notification.end")) {
+        const char *result = string(payload, "result");
+        if (!result || std::strcmp(result, "played") || !notification_ack.load() || output_live.load())
+            fail("notification_not_drained");
+        else {
+            terminal_ok.store(true);
+            terminal.store(true, std::memory_order_release);
         }
     } else if (!std::strcmp(event, "session.end")) {
         const char *result = string(payload, "result");
@@ -301,6 +341,8 @@ static void worker(void *)
         ready.store(false); stop_input.store(false); closing.store(false);
         client_finished.store(false);
         input_ended.store(false); output_live.store(false);
+        notification_ready.store(false); notification_ack.store(false);
+        output_bytes.store(0);
         message_open = false; incoming_used = frame_used = frame_length = 0;
         portENTER_CRITICAL(&ids_mux);
         session_id[0] = turn_id[0] = last_error[0] = 0;
@@ -308,6 +350,7 @@ static void worker(void *)
         const esp_err_t speaker_result = juvenal_speaker_init();
         if (JUVENAL_SPEAKER_ENABLED && speaker_result != ESP_OK)
             ESP_LOGW("JUVENAL_WS", "TX indisponivel: %s", esp_err_to_name(speaker_result));
+        if (notification_mode && speaker_result != ESP_OK) fail("notification_speaker_init");
         char authorization[180];
         std::snprintf(authorization, sizeof(authorization), "Authorization: Bearer %s\r\n", JUVENAL_WS_DEVICE_TOKEN);
         esp_websocket_client_config_t config = {};
@@ -319,8 +362,10 @@ static void worker(void *)
         config.buffer_size = 1024;
         config.task_stack = 6144;
         config.crt_bundle_attach = esp_crt_bundle_attach;
-        client = esp_websocket_client_init(&config);
-        if (!client) fail("client_init");
+        if (!fault.load()) {
+            client = esp_websocket_client_init(&config);
+            if (!client) fail("client_init");
+        }
         if (client && esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY, ws_event, nullptr) != ESP_OK)
             fail("event_registration");
         if (client && !fault.load() && esp_websocket_client_start(client) != ESP_OK) fail("connect_start");
@@ -334,13 +379,20 @@ static void worker(void *)
             const int64_t now = esp_timer_get_time();
             // Somente protecao da abertura; inatividade de conversa pertence ao Python.
             if (stage.load() == Stage::CONNECTING && now - started > 5000000LL) { fail("connect_timeout"); break; }
+            if (notification_mode && now - started > 195000000LL) { fail("notification_timeout"); break; }
             if (connected.load() && !hello) {
                 cJSON *payload = cJSON_CreateObject();
                 cJSON_AddStringToObject(payload, "device_id", JUVENAL_WS_DEVICE_ID);
-                cJSON_AddBoolToObject(payload, "playback", juvenal_speaker_available());
-                cJSON_AddBoolToObject(payload, "conversation_events", true);
                 cJSON_AddNumberToObject(payload, "playback_buffer_bytes", 16384);
-                hello = send("session.start", payload);
+                if (notification_mode) {
+                    cJSON_AddStringToObject(payload, "job_id", notification_job);
+                    cJSON_AddStringToObject(payload, "offer_id", notification_offer);
+                    hello = send("notification.start", payload);
+                } else {
+                    cJSON_AddBoolToObject(payload, "playback", juvenal_speaker_available());
+                    cJSON_AddBoolToObject(payload, "conversation_events", true);
+                    hello = send("session.start", payload);
+                }
             }
             if (ready.exchange(false)) {
                 const bool continuation = input_started;
@@ -448,6 +500,7 @@ static void worker(void *)
                     cJSON *payload = cJSON_CreateObject();
                     cJSON_AddNumberToObject(payload, "total_bytes", total);
                     cJSON_AddNumberToObject(payload, "total_samples", total / 2);
+                    if (notification_mode) notification_ack.store(true);
                     if (!send("playback.finished", payload)) break;
                 }
             }
@@ -456,12 +509,12 @@ static void worker(void *)
         capture.store(false, std::memory_order_release);
         while (writers.load()) vTaskDelay(1);
         // Captura compartilhada liberada antes de retomar a wake/painel.
-        std::memset(buffer, 0, capacity * sizeof(int16_t));
+        if (!notification_mode) std::memset(buffer, 0, capacity * sizeof(int16_t));
         if (client) {
             if (fault.load() && connected.load() && session_id[0] && !terminal.load()) {
                 cJSON *payload = cJSON_CreateObject();
                 cJSON_AddStringToObject(payload, "reason", "client_failure");
-                send("session.cancel", payload);
+                send(notification_mode ? "notification.cancel" : "session.cancel", payload);
             }
             closing.store(true);
             if (terminal.load()) {
@@ -478,16 +531,24 @@ static void worker(void *)
             client = nullptr;
         }
         juvenal_speaker_cancel();
+        if (notification_mode) juvenal_face_expression_set(-1, false);
         const bool success = terminal.load() && terminal_ok.load() && !fault.load();
         char error[64];
         portENTER_CRITICAL(&ids_mux);
         std::memcpy(error, last_error, sizeof(error));
         portEXIT_CRITICAL(&ids_mux);
-        if (!success) ESP_LOGW("JUVENAL_WS", "Interacao encerrada: %s; sem replay", error[0] ? error : "session_failed");
-        else ESP_LOGI("JUVENAL_WS", "Interacao concluida; retornando a espera");
+        if (!success) ESP_LOGW("JUVENAL_WS", "%s encerrada: %s; sem replay",
+                               notification_mode ? "Notificacao" : "Interacao", error[0] ? error : "session_failed");
+        else ESP_LOGI("JUVENAL_WS", "%s concluida; retornando a espera",
+                      notification_mode ? "Notificacao" : "Interacao");
         stage.store(Stage::IDLE, std::memory_order_release);
-        active.store(false, std::memory_order_release);
-        finished(success);
+        if (notification_mode) {
+            notification_played.store(success);
+            active.store(false, std::memory_order_release);
+        } else {
+            active.store(false, std::memory_order_release);
+            finished(success);
+        }
     }
 }
 }
@@ -530,6 +591,7 @@ bool juvenal_ws_wake(void)
     }
     bool idle = false;
     if (!active.compare_exchange_strong(idle, true)) return false;
+    notification_mode = false;
     std::snprintf(session_url,sizeof(session_url),"%s",url);
     samples.store(0); released.store(0); transmitted.store(0); overflow.store(false); last_rms.store(0);
     stage.store(Stage::CONNECTING, std::memory_order_release);
@@ -537,6 +599,30 @@ bool juvenal_ws_wake(void)
     xTaskNotifyGive(task);
     return true;
 }
+
+bool juvenal_ws_notify(const char *base, const char *job, const char *offer, int expression)
+{
+    if (!task || !juvenal_speaker_configured() || !juvenal_ws_valid_config(base) ||
+        !identifier(job, 32) || !identifier(offer, 32) ||
+        expression < 0 || !juvenal_face_expression_name(static_cast<unsigned>(expression))) return false;
+    bool idle = false;
+    if (!active.compare_exchange_strong(idle, true)) return false;
+    notification_mode = true;
+    notification_played.store(false);
+    notification_started.store(false);
+    notification_expression = expression;
+    std::strcpy(notification_job, job);
+    std::strcpy(notification_offer, offer);
+    std::snprintf(session_url, sizeof(session_url), "%s/notify", base);
+    capture.store(false);
+    overflow.store(false);
+    stage.store(Stage::CONNECTING, std::memory_order_release);
+    xTaskNotifyGive(task);
+    return true;
+}
+
+bool juvenal_ws_notification_played(void) { return notification_played.load(); }
+bool juvenal_ws_notification_started(void) { return notification_started.load(); }
 
 void juvenal_ws_on_pcm(const int16_t *input, size_t count)
 {

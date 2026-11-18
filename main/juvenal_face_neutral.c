@@ -9,8 +9,10 @@
  */
 #include <stdbool.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -18,6 +20,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_io_spi.h"
@@ -27,6 +30,7 @@
 #include "juvenal_speaker.h"
 #include "lvgl.h"
 #include "juvenal_face_neutral.h"
+#include "juvenal_config.h"
 
 #define LCD_W                  240
 #define LCD_H                  240
@@ -40,9 +44,12 @@
 #define LCD_BUFFER_LINES       20
 #define LED_GPIO               48
 #define TICK_MS                50
-#define SLEEP_AFTER_MS         (90U * 1000U)
 #define WAKE_SURPRISE_MS       640U
 #define RESULT_DISPLAY_MS      1500U
+
+_Static_assert(JUVENAL_SLEEP_TIMEOUT_SECONDS > 0 &&
+               JUVENAL_SLEEP_TIMEOUT_SECONDS <= JUVENAL_FACE_SLEEP_TIMEOUT_MAX_SECONDS,
+               "Invalid face sleep timeout");
 
 #define CLR_BG         0x07151F
 #define CLR_OUTLINE    0x164052
@@ -70,9 +77,81 @@ typedef enum {
 static portMUX_TYPE s_event_mux = portMUX_INITIALIZER_UNLOCKED;
 static int s_event;
 static bool s_is_sleeping;
+static unsigned s_sleep_timeout_seconds = JUVENAL_SLEEP_TIMEOUT_SECONDS;
+static int s_requested_expression = -1;
+static bool s_requested_visual_only;
+static unsigned s_expression_revision;
+static bool s_expression_presented;
+static unsigned s_rendered_revision;
+static int s_expression = -1;  /* Somente task LVGL */
+static bool s_expression_visual_only;
+static uint32_t s_expression_since;
+
+typedef struct {
+    const char *name;
+    int height, width, curve, gaze_x, gaze_y, brow, asymmetry, shift;
+    bool wink, bounce, oval;
+    uint32_t tint;
+} expression_t;
+
+// Geometria do rosto V2, com variantes das emoções do primeiro protótipo.
+static const expression_t EXPRESSIONS[] = {
+    {.name="neutral", .height=71, .curve=2},
+    {.name="listening", .height=78, .width=65, .gaze_x=3, .brow=-2},
+    {.name="thinking", .height=61, .gaze_x=7, .gaze_y=-5, .brow=5, .asymmetry=5},
+    {.name="happy", .height=53, .curve=16},
+    {.name="sad", .height=56, .curve=-14, .gaze_y=4, .brow=-7},
+    {.name="angry", .height=52, .curve=-7, .brow=10, .tint=0xF79E8C},
+    {.name="surprised", .height=85, .width=68, .brow=-2, .oval=true},
+    {.name="talking", .height=68, .gaze_x=2},
+    {.name="sleepy", .height=16, .curve=-3, .tint=CLR_SLEEP},
+    {.name="confused", .height=65, .curve=-6, .gaze_x=-6, .brow=4, .asymmetry=11},
+    {.name="worried", .height=71, .curve=-9, .gaze_x=4, .gaze_y=5, .brow=-9},
+    {.name="wink", .height=65, .curve=12, .wink=true},
+    {.name="love", .height=77, .curve=12, .tint=0xFFA8CC, .bounce=true},
+    {.name="playful", .height=65, .curve=13, .gaze_x=-8, .wink=true, .bounce=true},
+    {.name="silly", .height=68, .curve=7, .gaze_x=4, .gaze_y=7, .asymmetry=18, .bounce=true},
+    {.name="smirk", .height=56, .curve=10, .gaze_x=8, .asymmetry=8, .shift=8},
+    {.name="working_hard", .height=53, .curve=-3, .gaze_y=5, .brow=7},
+    {.name="excited", .height=81, .width=68, .curve=17, .gaze_y=-3, .bounce=true},
+    {.name="cool", .height=40, .curve=5, .gaze_x=5, .shift=-5, .tint=0x57B8D4},
+    {.name="cry", .height=48, .curve=-15, .gaze_y=8, .brow=-10, .bounce=true, .tint=0x7DBDEB},
+};
+
+const char *juvenal_face_expression_name(unsigned index)
+{
+    return index < sizeof(EXPRESSIONS) / sizeof(EXPRESSIONS[0]) ? EXPRESSIONS[index].name : NULL;
+}
+
+int juvenal_face_expression_id(const char *name)
+{
+    if (!name) return -1;
+    for (unsigned i = 0; i < sizeof(EXPRESSIONS) / sizeof(EXPRESSIONS[0]); ++i)
+        if (!strcmp(name, EXPRESSIONS[i].name)) return (int)i;
+    return -1;
+}
+
+void juvenal_face_expression_set(int index, bool visual_only)
+{
+    taskENTER_CRITICAL(&s_event_mux);
+    s_requested_expression = index >= 0 && juvenal_face_expression_name((unsigned)index) ? index : -1;
+    s_requested_visual_only = visual_only;
+    ++s_expression_revision;
+    s_expression_presented = false;
+    taskEXIT_CRITICAL(&s_event_mux);
+}
+
+bool juvenal_face_expression_presented(void)
+{
+    taskENTER_CRITICAL(&s_event_mux);
+    const bool presented = s_expression_presented;
+    taskEXIT_CRITICAL(&s_event_mux);
+    return presented;
+}
 static face_pose_t s_pose = POSE_IDLE;   /* Somente task LVGL */
+static unsigned s_applied_sleep_timeout_seconds;
 static uint32_t s_pose_since;
-static uint32_t s_idle_since;
+static int64_t s_idle_since_us;
 static uint32_t s_blink_at;
 static uint32_t s_last_blink_start;
 static uint32_t s_double_blink_at;
@@ -214,7 +293,7 @@ static void set_pose(face_pose_t pose, uint32_t now)
     s_pose = pose;
     s_pose_since = now;
     if (pose == POSE_IDLE) {
-        s_idle_since = now;
+        s_idle_since_us = esp_timer_get_time();
         s_blink_at = now + random_between(1900, 4800);
         s_gaze_at = now + random_between(700, 1800);
         s_brow_at = now + random_between(1200, 3600);
@@ -238,6 +317,23 @@ static int eyelid_height(uint32_t elapsed, int normal_h)
     return 7 + (int)((normal_h - 7) * (elapsed - 105U) / (D - 105U));
 }
 
+bool juvenal_face_set_sleep_timeout(unsigned seconds)
+{
+    if (seconds == 0 || seconds > JUVENAL_FACE_SLEEP_TIMEOUT_MAX_SECONDS) return false;
+    taskENTER_CRITICAL(&s_event_mux);
+    s_sleep_timeout_seconds = seconds;
+    taskEXIT_CRITICAL(&s_event_mux);
+    return true;
+}
+
+unsigned juvenal_face_get_sleep_timeout(void)
+{
+    taskENTER_CRITICAL(&s_event_mux);
+    const unsigned seconds = s_sleep_timeout_seconds;
+    taskEXIT_CRITICAL(&s_event_mux);
+    return seconds;
+}
+
 static void update_pose(uint32_t now)
 {
     const uint32_t elapsed = now - s_pose_since;
@@ -245,8 +341,14 @@ static void update_pose(uint32_t now)
     else if (s_pose == POSE_SOUND_WAKE && elapsed >= 760U) set_pose(POSE_IDLE, now);
     else if ((s_pose == POSE_SUCCESS || s_pose == POSE_ERROR) &&
              elapsed >= RESULT_DISPLAY_MS) set_pose(POSE_IDLE, now);
-    else if (s_pose == POSE_IDLE && (now - s_idle_since) >= SLEEP_AFTER_MS)
-        set_pose(POSE_SLEEP, now);
+    else if (s_pose == POSE_IDLE) {
+        const int64_t idle_us = esp_timer_get_time() - s_idle_since_us;
+        if (idle_us >= (int64_t)s_applied_sleep_timeout_seconds * 1000000) {
+            set_pose(POSE_SLEEP, now);
+            ESP_LOGI(TAG, "Repouso visual iniciado; inatividade_ms=%" PRId64 " limite_s=%u",
+                     idle_us / 1000, s_applied_sleep_timeout_seconds);
+        }
+    }
 }
 
 static void update_idle_random(uint32_t now)
@@ -291,6 +393,7 @@ static void animate_face(uint32_t now)
     bool sad_brows = false;
     bool sleeping = false;
     bool wink_left = false;
+    const expression_t *expression = s_expression >= 0 ? &EXPRESSIONS[s_expression] : NULL;
     const uint32_t elapsed = now - s_pose_since;
 
     /* Movimento ocular continuo por aproximacao, sem saltos mecanicos. */
@@ -364,8 +467,27 @@ static void animate_face(uint32_t now)
         break;
     }
 
+    if (expression) {
+        const uint32_t face_elapsed = now - s_expression_since;
+        eye_h = expression->height;
+        eye_w = expression->width ? expression->width : 63;
+        eye_y = 107 - eye_h / 2 + (expression->bounce && (face_elapsed / 130U) % 2U ? 3 : 0);
+        gx = expression->gaze_x + (s_expression == 0 ? (int)s_gaze_x : 0);
+        gy = expression->gaze_y + (s_expression == 0 ? (int)s_gaze_y : 0);
+        brow_y = 8;
+        mouth = expression->curve;
+        mouth_shift = expression->shift;
+        sleeping = eye_h < 22;
+        show_brows = !sleeping;
+        sad_brows = false;
+        wink_left = expression->wink && face_elapsed % 1250U < 310U;
+    }
+
     int blink_h = eye_h;
-    if (s_pose == POSE_IDLE) {
+    if (expression && !sleeping) {
+        const uint32_t blink = (now - s_expression_since + 1600U) % 3100U;
+        if (blink < 170U) blink_h = eyelid_height(blink, eye_h);
+    } else if (s_pose == POSE_IDLE) {
         /* Atualizacao de blink: janela em torno do ultimo disparo.
            s_blink_at aponta para a PROXIMA piscada, por isso precisamos
            guardar inicio da ultima em variavel separada (abaixo). */
@@ -378,6 +500,8 @@ static void animate_face(uint32_t now)
 
     for (int i = 0; i < 2; ++i) {
         int this_h = (wink_left && i == 0) ? 7 : blink_h;
+        if (expression && !sleeping && !wink_left && i == 1)
+            this_h = max_int(7, this_h - expression->asymmetry);
         int this_y = eye_y + (eye_h - this_h) / 2;
         lv_obj_set_pos(s_eyes[i], i == 0 ? 42 : 135, this_y);
         lv_obj_set_size(s_eyes[i], eye_w, this_h);
@@ -389,16 +513,20 @@ static void animate_face(uint32_t now)
             lv_obj_set_pos(s_pupils[i], px, py);
             lv_obj_set_pos(s_shines[i], px + 3, py + 3);
         }
-        if (sad_brows) {
+        if (expression && expression->brow) {
+            const int slope = i ? -expression->brow : expression->brow;
+            brow_shape(i, brow_y - slope, brow_y + slope, show_brows);
+        } else if (sad_brows) {
             if (i == 0) brow_shape(i, 17, 3, true);
             else brow_shape(i, 3, 17, true);
         } else {
             brow_shape(i, brow_y, brow_y, show_brows);
         }
     }
-    lv_obj_set_style_bg_color(s_eyes[0], lv_color_hex(sleeping ? CLR_SLEEP : CLR_EYES), 0);
-    lv_obj_set_style_bg_color(s_eyes[1], lv_color_hex(sleeping ? CLR_SLEEP : CLR_EYES), 0);
-    lv_obj_set_style_line_color(s_mouth, lv_color_hex(s_pose == POSE_ERROR ? CLR_SAD : CLR_MOUTH), 0);
+    const uint32_t color = expression && expression->tint ? expression->tint : sleeping ? CLR_SLEEP : CLR_EYES;
+    lv_obj_set_style_bg_color(s_eyes[0], lv_color_hex(color), 0);
+    lv_obj_set_style_bg_color(s_eyes[1], lv_color_hex(color), 0);
+    lv_obj_set_style_line_color(s_mouth, lv_color_hex(!expression && s_pose == POSE_ERROR ? CLR_SAD : CLR_MOUTH), 0);
     bool playing = false;
     const unsigned amplitude = juvenal_speaker_played_level(&playing);
     float target = amplitude < 80 ? 0.0f : (float)amplitude / 6000.0f;
@@ -406,13 +534,15 @@ static void animate_face(uint32_t now)
     if (!playing) s_audio_open = 0.0f;
     else s_audio_open += (target - s_audio_open) * (target > s_audio_open ? 0.70f : 0.45f);
     const int opening = (int)(s_audio_open * 26.0f);
-    const bool open = playing && opening > 1;
+    const bool oval = !playing && expression && expression->oval && s_expression_visual_only;
+    const bool open = oval || (playing && opening > 1);
     hide_obj(s_mouth, open);
     hide_obj(s_talking_mouth, !open);
     if (open) {
-        int width = 40 + opening;
-        lv_obj_set_size(s_talking_mouth, width, opening + 3);
-        lv_obj_set_pos(s_talking_mouth, 120 - width / 2, 179 - opening / 2);
+        const int width = oval ? 29 : 40 + opening;
+        const int height = oval ? 33 : opening + 3;
+        lv_obj_set_size(s_talking_mouth, width, height);
+        lv_obj_set_pos(s_talking_mouth, 120 - width / 2, 179 - (oval ? height : opening) / 2);
     }
     mouth_curve(mouth, mouth_shift);
 }
@@ -424,7 +554,17 @@ static void face_timer_cb(lv_timer_t *timer)
     taskENTER_CRITICAL(&s_event_mux);
     const int event = s_event;
     s_event = 0;
+    const unsigned revision = s_expression_revision;
+    const int expression = s_requested_expression;
+    const bool visual_only = s_requested_visual_only;
+    const unsigned sleep_timeout_seconds = s_sleep_timeout_seconds;
     taskEXIT_CRITICAL(&s_event_mux);
+    if (revision != s_rendered_revision) {
+        s_expression = expression;
+        s_expression_visual_only = visual_only;
+        s_expression_since = now;
+        s_rendered_revision = revision;
+    }
     if (event != 0) {
         switch (event) {
         case JUVENAL_FACE_WAKE: set_pose(POSE_WAKE, now); break;
@@ -440,15 +580,24 @@ static void face_timer_cb(lv_timer_t *timer)
         default: break;
         }
     }
+    if (sleep_timeout_seconds != s_applied_sleep_timeout_seconds) {
+        s_applied_sleep_timeout_seconds = sleep_timeout_seconds;
+        if (s_pose == POSE_SLEEP) set_pose(POSE_IDLE, now);
+        else if (s_pose == POSE_IDLE) s_idle_since_us = esp_timer_get_time();
+    }
     /* A ultima piscada e atualizada somente ao agendar a proxima. */
     if (s_pose == POSE_IDLE && (int32_t)(now - s_blink_at) >= 0) {
         s_last_blink_start = now;
     }
     update_pose(now);
     taskENTER_CRITICAL(&s_event_mux);
-    s_is_sleeping = (s_pose == POSE_SLEEP);
+    s_is_sleeping = s_expression < 0 && s_pose == POSE_SLEEP;
     taskEXIT_CRITICAL(&s_event_mux);
     animate_face(now);
+    taskENTER_CRITICAL(&s_event_mux);
+    if (s_expression >= 0 && s_expression_revision == revision)
+        s_expression_presented = true;
+    taskEXIT_CRITICAL(&s_event_mux);
     update_led(now - s_pose_since);
 }
 
@@ -499,6 +648,7 @@ static bool show_face(void)
 
     /* Sem label inferior: somente rosto, aro e ponto decorativo superior. */
     const uint32_t now = lv_tick_get();
+    s_applied_sleep_timeout_seconds = juvenal_face_get_sleep_timeout();
     set_pose(POSE_IDLE, now);
     return lv_timer_create(face_timer_cb, TICK_MS, NULL) != NULL;
 }
@@ -552,6 +702,6 @@ esp_err_t juvenal_face_neutral_init(void)
     const bool created = show_face();
     lvgl_port_unlock();
     FACE_INIT_CHECK(created ? ESP_OK : ESP_ERR_NO_MEM);
-    ESP_LOGI(TAG, "Rosto vivo inicializado; repouso apos %u s", (unsigned)(SLEEP_AFTER_MS / 1000U));
+    ESP_LOGI(TAG, "Rosto vivo inicializado; repouso apos %u s", juvenal_face_get_sleep_timeout());
     return ESP_OK;
 }

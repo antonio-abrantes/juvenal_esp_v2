@@ -25,6 +25,7 @@
 #include "juvenal_ws.h"
 #include "juvenal_events.h"
 #include "juvenal_led.h"
+#include "juvenal_face_neutral.h"
 
 extern const uint8_t juvenal_web_html_start[] asm("_binary_juvenal_web_html_start");
 
@@ -39,6 +40,7 @@ static std::atomic<unsigned> s_events_revision{0}, s_events_saved{0}, s_events_a
 static SemaphoreHandle_t s_url_mutex = nullptr;
 static httpd_handle_t s_server = nullptr;
 static std::atomic<unsigned> s_volume_revision{0}, s_volume_saved{0};
+static std::atomic<unsigned> s_sleep_revision{0}, s_sleep_saved{0};
 static TickType_t s_volume_attempt;
 static esp_err_t s_routes_error = ESP_OK;
 
@@ -157,6 +159,25 @@ static esp_err_t post_config(httpd_req_t *req)
     body[received]=0;
     cJSON *doc=cJSON_Parse(body);
     if(!doc)return error(req,"400 Bad Request","JSON invalido");
+    const cJSON *sleep = cJSON_GetObjectItemCaseSensitive(doc, "sleep_timeout_seconds");
+    if (sleep) {
+        const bool valid = cJSON_IsObject(doc) && doc->child == sleep && !sleep->next &&
+            cJSON_IsNumber(sleep) && sleep->valuedouble >= 1 &&
+            sleep->valuedouble <= JUVENAL_FACE_SLEEP_TIMEOUT_MAX_SECONDS &&
+            std::floor(sleep->valuedouble) == sleep->valuedouble;
+        const unsigned seconds = valid ? static_cast<unsigned>(sleep->valuedouble) : 0;
+        cJSON_Delete(doc);
+        if (!valid)
+            return error(req, "400 Bad Request", "Tempo de repouso deve ser inteiro entre 1 e 86400 segundos");
+
+        xSemaphoreTake(s_url_mutex, portMAX_DELAY);
+        if (seconds != juvenal_face_get_sleep_timeout()) {
+            juvenal_face_set_sleep_timeout(seconds);
+            s_sleep_revision.fetch_add(1);
+        }
+        xSemaphoreGive(s_url_mutex);
+        return json(req, "200 OK", "{\"message\":\"Tempo de repouso aplicado. Aguarde salvar antes de reiniciar.\"}");
+    }
     const cJSON *field=cJSON_GetObjectItemCaseSensitive(doc,"url");
     bool ok=cJSON_IsString(field)&&valid_url(field->valuestring) && juvenal_web_set_url(field->valuestring);
     cJSON_Delete(doc);
@@ -214,7 +235,7 @@ static esp_err_t get_events_config(httpd_req_t *req)
         "{\"enabled\":%s,\"persisted\":%s,\"save_failed\":%s,"
         "\"control\":\"%s\",\"last_result\":\"%s\",\"speaker_available\":%s}",
         enabled ? "true" : "false", persisted ? "true" : "false", save_failed ? "true" : "false",
-        juvenal_events_status(), juvenal_events_last_result(), juvenal_speaker_available() ? "true" : "false");
+        juvenal_events_status(), juvenal_events_last_result(), juvenal_speaker_configured() ? "true" : "false");
     return json(req, "200 OK", body);
 }
 
@@ -315,14 +336,16 @@ static esp_err_t post_send(httpd_req_t *req)
 static esp_err_t get_status(httpd_req_t *req)
 {
     if(!authenticated(req))return ESP_OK;
-    char buf[1024];juvenal_capture_web_status(buf,sizeof(buf));
+    char buf[1152];juvenal_capture_web_status(buf,sizeof(buf));
     const size_t used = std::strlen(buf);
     if (!used || buf[used - 1] != '}') return error(req,"500 Internal Server Error","Status indisponivel");
     const int count = std::snprintf(buf + used - 1, sizeof(buf) - used + 1,
-        ",\"volume\":%u,\"volume_saved\":%s,\"boot_state\":\"%s\"}",
+        ",\"volume\":%u,\"volume_saved\":%s,\"boot_state\":\"%s\","
+        "\"sleep_timeout_seconds\":%u,\"sleep_timeout_saved\":%s}",
         juvenal_speaker_get_volume(),
         s_volume_revision.load() == s_volume_saved.load() ? "true" : "false",
-        juvenal_led_state_name());
+        juvenal_led_state_name(), juvenal_face_get_sleep_timeout(),
+        s_sleep_revision.load() == s_sleep_saved.load() ? "true" : "false");
     if (count < 0 || size_t(count) >= sizeof(buf) - used + 1)
         return error(req,"500 Internal Server Error","Status excedeu limite");
     return json(req,"200 OK",buf);
@@ -380,6 +403,9 @@ extern "C" esp_err_t juvenal_web_init(void)
         uint8_t saved_volume = 100;
         if (nvs_get_u8(nvs, "volume", &saved_volume) == ESP_OK && saved_volume <= 100)
             juvenal_speaker_set_volume(saved_volume);
+        uint32_t saved_sleep_seconds;
+        if (nvs_get_u32(nvs, "sleep_sec", &saved_sleep_seconds) == ESP_OK)
+            juvenal_face_set_sleep_timeout(saved_sleep_seconds);
         nvs_close(nvs);
     }
     return ESP_OK;
@@ -512,6 +538,7 @@ extern "C" esp_err_t juvenal_web_start(void)
 extern "C" bool juvenal_web_settings_pending(void)
 {
     return s_volume_revision.load() != s_volume_saved.load() || s_ws_revision.load() != s_ws_saved.load() ||
+           s_sleep_revision.load() != s_sleep_saved.load() ||
            s_events_revision.load() != s_events_attempted.load();
 }
 
@@ -523,27 +550,33 @@ static void flush_base_settings()
     char ws_url[URL_MAX + 1];
     xSemaphoreTake(s_url_mutex,portMAX_DELAY);
     const unsigned ws_revision = s_ws_revision.load();
+    const unsigned sleep_revision = s_sleep_revision.load();
+    const uint32_t sleep_seconds = juvenal_face_get_sleep_timeout();
     std::snprintf(ws_url,sizeof(ws_url),"%s",s_ws_url);
     xSemaphoreGive(s_url_mutex);
     const TickType_t now = xTaskGetTickCount();
-    if ((revision == s_volume_saved.load() && ws_revision == s_ws_saved.load()) ||
+    if ((revision == s_volume_saved.load() && ws_revision == s_ws_saved.load() &&
+         sleep_revision == s_sleep_saved.load()) ||
         now - s_volume_attempt < pdMS_TO_TICKS(2000)) return;
     s_volume_attempt = now;
     const uint8_t value = static_cast<uint8_t>(juvenal_speaker_get_volume());
     nvs_handle_t handle;
     esp_err_t result = nvs_open("juvenal_web", NVS_READWRITE, &handle);
     if (result == ESP_OK) {
-        result = nvs_set_u8(handle, "volume", value);
+        if (revision != s_volume_saved.load()) result = nvs_set_u8(handle, "volume", value);
         if (result == ESP_OK && ws_revision != s_ws_saved.load()) {
             result = ws_url[0] ? nvs_set_str(handle,"ws_url",ws_url) : nvs_erase_key(handle,"ws_url");
             if (result == ESP_ERR_NVS_NOT_FOUND) result = ESP_OK;
         }
+        if (result == ESP_OK && sleep_revision != s_sleep_saved.load())
+            result = nvs_set_u32(handle, "sleep_sec", sleep_seconds);
         if (result == ESP_OK) result = nvs_commit(handle);
         nvs_close(handle);
     }
     if (result == ESP_OK) {
         s_volume_saved.store(revision); s_ws_saved.store(ws_revision);
-        ESP_LOGI(TAG,"Configuracao local persistida (volume/WS)");
+        s_sleep_saved.store(sleep_revision);
+        ESP_LOGI(TAG,"Configuracao local persistida (volume/WS/repouso)");
     } else ESP_LOGW(TAG, "Configuracao aplicada; persistencia pendente: %s", esp_err_to_name(result));
 }
 
