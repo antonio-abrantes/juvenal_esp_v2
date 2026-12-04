@@ -12,7 +12,7 @@ LOCAL_VOICE_ENABLED no servidor pode continuar true para diagnóstico no computa
 
 ## Captura, estados e limites
 
-O capturador I2S do MicroWakeWord é único. subscribe encaminha PCM original ao buffer durante a sessão; rede e processamento de saída ficam em task separada. Não há segundo RX nem alteração nos GPIO10/11/12. HPF 80 Hz + ganho 1,6× são aplicados no worker, preservando continuidade do filtro e o PCM original do detector.
+O capturador I2S do MicroWakeWord é único. subscribe encaminha PCM original ao buffer durante a sessão; rede e processamento de saída ficam em task separada. Não há segundo RX nem alteração nos GPIO10/11/12. O worker aplica HPF 80 Hz e o ganho digital selecionado para a captura WebSocket, preservando a continuidade do filtro e o PCM original do detector. O ganho é lido no início de cada escuta e o padrão é 1,60×.
 
 A captura WS usa a área PSRAM do diagnóstico manual como ring, com exclusão por Phase. O produtor escreve em posições circulares e o worker libera cada bloco após copiá-lo para envio, sem acumular toda a fala. Há pré-captura durante conexão; o servidor determina fim por VAD/input.stop e recebe input.end com amostras efetivamente enviadas. A capacidade do ring limita backlog de rede, não a duração da fala. Somente o WAV manual/legado continua limitado a6s. Overflow real de PCM pendente, falha de rede/formato ou prazo de proteção aborta sem executar comando cortado.
 
@@ -56,7 +56,9 @@ No endereço recebido no log: [http://192.168.100.50/](http://192.168.100.50/), 
 
 Volume do alto-falante:0–100%, inteiro;0=mudo,100=nível original. Default100 preserva comportamento anterior. O botão aplica em RAM, inclusive durante playback, e o status indica salvamento pendente/salvo. Persistência em juvenal_web/volume ocorre apenas quando o estado pode ser reservado entre interações/capturas; não há escrita NVS na tarefa I2S ou durante WS ativo. Aguarde Salvo no ESP32 antes de reiniciar. O ajuste afeta somente TX; volume do microfone/limiares permanecem.
 
-GET/POST /api/volume exigem Basic Auth; POST também exige X-Juvenal-UI:1 e corpo JSON com único inteiro volume. Não há credenciais no JavaScript. O HTTP sem TLS permanece restrito à LAN confiável.
+`GET/POST /api/volume` exigem Basic Auth. O `GET` retorna `volume`, `persisted` e `mic_gain` com o valor percentual, a faixa, o padrão e o estado da gravação. O `POST` exige `X-Juvenal-UI: 1` e um objeto com um único inteiro, `volume` de 0 a 100 ou `mic_gain_percent` de 50 a 250. O ganho usa a chave `mic_gain` no mesmo namespace NVS e volta para 160% se a chave estiver ausente ou inválida. A gravação ocorre entre interações, junto com as demais configurações. O HTTP sem TLS permanece restrito à LAN confiável.
+
+No painel local da placa, abra **Ganho do microfone** para ajustar a escuta da conversa. **Restaurar padrão** volta para 1,60× e remove a configuração personalizada do ganho na próxima gravação em NVS. Aguarde **Salvo no ESP32** antes de reiniciar. As configurações já persistidas de volume, URLs, eventos e repouso do rosto são recuperadas na inicialização, com o mesmo mapa de partições. Em 1,60×, o worker continua usando o mesmo multiplicador `1.6f`, filtro e formato PCM da versão anterior. A gravação WAV de teste usa seu ganho fixo.
 
 ### LED de inicialização
 

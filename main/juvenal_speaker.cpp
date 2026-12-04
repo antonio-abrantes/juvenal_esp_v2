@@ -34,16 +34,6 @@ static bool valid_pin(int pin)
     return true;
 }
 
-static bool configured()
-{
-    return JUVENAL_SPEAKER_ENABLED &&
-        valid_pin(JUVENAL_TX_BCLK_GPIO) && valid_pin(JUVENAL_TX_WS_GPIO) &&
-        valid_pin(JUVENAL_TX_DOUT_GPIO) &&
-        JUVENAL_TX_BCLK_GPIO != JUVENAL_TX_WS_GPIO &&
-        JUVENAL_TX_BCLK_GPIO != JUVENAL_TX_DOUT_GPIO &&
-        JUVENAL_TX_WS_GPIO != JUVENAL_TX_DOUT_GPIO;
-}
-
 // O callback confirma o buffer que SAIU pelo DMA e preenche seu proximo ciclo.
 // Nao usa rede, heap, LVGL ou operacoes de bloqueio.
 static bool IRAM_ATTR on_sent(i2s_chan_handle_t, i2s_event_data_t *event, void *)
@@ -102,9 +92,19 @@ static bool IRAM_ATTR on_sent(i2s_chan_handle_t, i2s_event_data_t *event, void *
 }
 }
 
+bool juvenal_speaker_configured(void)
+{
+    return JUVENAL_SPEAKER_ENABLED &&
+        valid_pin(JUVENAL_TX_BCLK_GPIO) && valid_pin(JUVENAL_TX_WS_GPIO) &&
+        valid_pin(JUVENAL_TX_DOUT_GPIO) &&
+        JUVENAL_TX_BCLK_GPIO != JUVENAL_TX_WS_GPIO &&
+        JUVENAL_TX_BCLK_GPIO != JUVENAL_TX_DOUT_GPIO &&
+        JUVENAL_TX_WS_GPIO != JUVENAL_TX_DOUT_GPIO;
+}
+
 esp_err_t juvenal_speaker_init(void)
 {
-    if (!configured()) return ESP_ERR_INVALID_STATE;
+    if (!juvenal_speaker_configured()) return ESP_ERR_INVALID_STATE;
     if (tx) return ESP_OK;
     i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
     channel.dma_desc_num = 4;
@@ -131,7 +131,7 @@ esp_err_t juvenal_speaker_init(void)
     return result;
 }
 
-bool juvenal_speaker_available(void) { return configured() && tx != nullptr; }
+bool juvenal_speaker_available(void) { return juvenal_speaker_configured() && tx != nullptr; }
 
 bool juvenal_speaker_begin(void)
 {

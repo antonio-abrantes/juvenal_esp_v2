@@ -23,7 +23,9 @@
 #include "juvenal_web.h"
 #include "juvenal_speaker.h"
 #include "juvenal_ws.h"
+#include "juvenal_events.h"
 #include "juvenal_led.h"
+#include "juvenal_face_neutral.h"
 
 extern const uint8_t juvenal_web_html_start[] asm("_binary_juvenal_web_html_start");
 
@@ -33,9 +35,15 @@ static constexpr size_t URL_MAX = 255;
 static char s_url[URL_MAX + 1] = {};
 static char s_ws_url[URL_MAX + 1] = {};
 static std::atomic<unsigned> s_ws_revision{0}, s_ws_saved{0};
+static std::atomic<bool> s_events_enabled{JUVENAL_EVENTS_ENABLED};
+static std::atomic<unsigned> s_events_revision{0}, s_events_saved{0}, s_events_attempted{0};
 static SemaphoreHandle_t s_url_mutex = nullptr;
 static httpd_handle_t s_server = nullptr;
 static std::atomic<unsigned> s_volume_revision{0}, s_volume_saved{0};
+static constexpr unsigned MIC_GAIN_MIN = 50, MIC_GAIN_DEFAULT = 160, MIC_GAIN_MAX = 250;
+static std::atomic<unsigned> s_mic_gain{MIC_GAIN_DEFAULT};
+static std::atomic<unsigned> s_mic_revision{0}, s_mic_saved{0};
+static std::atomic<unsigned> s_sleep_revision{0}, s_sleep_saved{0};
 static TickType_t s_volume_attempt;
 static esp_err_t s_routes_error = ESP_OK;
 
@@ -154,6 +162,25 @@ static esp_err_t post_config(httpd_req_t *req)
     body[received]=0;
     cJSON *doc=cJSON_Parse(body);
     if(!doc)return error(req,"400 Bad Request","JSON invalido");
+    const cJSON *sleep = cJSON_GetObjectItemCaseSensitive(doc, "sleep_timeout_seconds");
+    if (sleep) {
+        const bool valid = cJSON_IsObject(doc) && doc->child == sleep && !sleep->next &&
+            cJSON_IsNumber(sleep) && sleep->valuedouble >= 1 &&
+            sleep->valuedouble <= JUVENAL_FACE_SLEEP_TIMEOUT_MAX_SECONDS &&
+            std::floor(sleep->valuedouble) == sleep->valuedouble;
+        const unsigned seconds = valid ? static_cast<unsigned>(sleep->valuedouble) : 0;
+        cJSON_Delete(doc);
+        if (!valid)
+            return error(req, "400 Bad Request", "Tempo de repouso deve ser inteiro entre 1 e 86400 segundos");
+
+        xSemaphoreTake(s_url_mutex, portMAX_DELAY);
+        if (seconds != juvenal_face_get_sleep_timeout()) {
+            juvenal_face_set_sleep_timeout(seconds);
+            s_sleep_revision.fetch_add(1);
+        }
+        xSemaphoreGive(s_url_mutex);
+        return json(req, "200 OK", "{\"message\":\"Tempo de repouso aplicado. Aguarde salvar antes de reiniciar.\"}");
+    }
     const cJSON *field=cJSON_GetObjectItemCaseSensitive(doc,"url");
     bool ok=cJSON_IsString(field)&&valid_url(field->valuestring) && juvenal_web_set_url(field->valuestring);
     cJSON_Delete(doc);
@@ -197,13 +224,70 @@ static esp_err_t post_ws_config(httpd_req_t *req)
     if (!valid) return error(req,"400 Bad Request","Use ws:// ou wss://host[:porta]/ws/esp, sem token na URL. Vazio restaura padrao.");
     return json(req,"202 Accepted","{\"message\":\"Destino WS aplicado para a proxima conversa. Aguarde salvar antes de reiniciar.\"}");
 }
+static esp_err_t get_events_config(httpd_req_t *req)
+{
+    if (!authenticated(req)) return ESP_OK;
+    char body[240];
+    xSemaphoreTake(s_url_mutex, portMAX_DELAY);
+    const bool enabled = s_events_enabled.load();
+    const unsigned revision = s_events_revision.load();
+    const bool persisted = revision == s_events_saved.load();
+    const bool save_failed = !persisted && revision == s_events_attempted.load();
+    xSemaphoreGive(s_url_mutex);
+    std::snprintf(body, sizeof(body),
+        "{\"enabled\":%s,\"persisted\":%s,\"save_failed\":%s,"
+        "\"control\":\"%s\",\"last_result\":\"%s\",\"speaker_available\":%s}",
+        enabled ? "true" : "false", persisted ? "true" : "false", save_failed ? "true" : "false",
+        juvenal_events_status(), juvenal_events_last_result(), juvenal_speaker_configured() ? "true" : "false");
+    return json(req, "200 OK", body);
+}
+
+static esp_err_t post_events_config(httpd_req_t *req)
+{
+    if (!authenticated(req)) return ESP_OK;
+    if (!valid_mutation(req)) return error(req, "403 Forbidden", "Cabecalho de seguranca ausente");
+    if (req->content_len <= 0 || req->content_len > 64)
+        return error(req, "400 Bad Request", "Corpo invalido");
+    char body[65];
+    size_t received = 0;
+    while (received < req->content_len) {
+        const int count = httpd_req_recv(req, body + received, req->content_len - received);
+        if (count <= 0) return error(req, "408 Request Timeout", "Formulario incompleto");
+        received += count;
+    }
+    body[received] = 0;
+    cJSON *doc = cJSON_ParseWithLengthOpts(body, received + 1, nullptr, true);
+    const auto *field = cJSON_GetObjectItemCaseSensitive(doc, "enabled");
+    const bool valid = cJSON_IsObject(doc) && cJSON_IsBool(field) && doc->child == field && !field->next;
+    const bool enable = cJSON_IsTrue(field);
+    cJSON_Delete(doc);
+    if (!valid) return error(req, "400 Bad Request", "Informe enabled como booleano");
+    xSemaphoreTake(s_url_mutex, portMAX_DELAY);
+    if (s_events_enabled.exchange(enable) != enable || s_events_revision.load() != s_events_saved.load())
+        s_events_revision.fetch_add(1);
+    xSemaphoreGive(s_url_mutex);
+    return json(req, "202 Accepted", "{\"message\":\"Configuracao aplicada. Aguarde salvar antes de reiniciar.\"}");
+}
+
+static void mic_gain_status(char *body, size_t size)
+{
+    xSemaphoreTake(s_url_mutex, portMAX_DELAY);
+    std::snprintf(body, size, "{\"percent\":%u,\"min\":%u,\"default\":%u,\"max\":%u,\"persisted\":%s}",
+                  s_mic_gain.load(), MIC_GAIN_MIN, MIC_GAIN_DEFAULT, MIC_GAIN_MAX,
+                  s_mic_revision.load() == s_mic_saved.load() ? "true" : "false");
+    xSemaphoreGive(s_url_mutex);
+}
+
 static esp_err_t get_volume(httpd_req_t *req)
 {
     if (!authenticated(req)) return ESP_OK;
-    char body[160];
-    std::snprintf(body, sizeof(body), "{\"volume\":%u,\"persisted\":%s}",
+    char body[256], gain[128];
+    mic_gain_status(gain, sizeof(gain));
+    xSemaphoreTake(s_url_mutex, portMAX_DELAY);
+    std::snprintf(body, sizeof(body), "{\"volume\":%u,\"persisted\":%s,\"mic_gain\":%s}",
                   juvenal_speaker_get_volume(),
-                  s_volume_revision.load() == s_volume_saved.load() ? "true" : "false");
+                  s_volume_revision.load() == s_volume_saved.load() ? "true" : "false", gain);
+    xSemaphoreGive(s_url_mutex);
     return json(req, "200 OK", body);
 }
 static esp_err_t post_volume(httpd_req_t *req)
@@ -220,20 +304,31 @@ static esp_err_t post_volume(httpd_req_t *req)
     }
     body[received] = 0;
     cJSON *doc = cJSON_ParseWithLengthOpts(body, received + 1, nullptr, true);
-    const cJSON *field = cJSON_GetObjectItemCaseSensitive(doc, "volume");
-    const bool valid = cJSON_IsObject(doc) && doc->child == field && field && !field->next &&
+    const cJSON *field = cJSON_IsObject(doc) ? doc->child : nullptr;
+    const bool volume = field && field->string && !std::strcmp(field->string, "volume");
+    const bool mic_gain = field && field->string && !std::strcmp(field->string, "mic_gain_percent");
+    const bool valid = (volume || mic_gain) && !field->next &&
         cJSON_IsNumber(field) && std::isfinite(field->valuedouble) &&
-        field->valuedouble >= 0 && field->valuedouble <= 100 &&
+        field->valuedouble >= (volume ? 0 : MIC_GAIN_MIN) &&
+        field->valuedouble <= (volume ? 100 : MIC_GAIN_MAX) &&
         std::floor(field->valuedouble) == field->valuedouble;
     const unsigned value = valid ? static_cast<unsigned>(field->valuedouble) : 0;
     cJSON_Delete(doc);
-    if (!valid) return error(req,"400 Bad Request","Volume deve ser inteiro entre 0 e 100");
-    if (juvenal_speaker_get_volume() != value) {
-        juvenal_speaker_set_volume(value);
-        s_volume_revision.fetch_add(1);
+    if (!valid) return error(req,"400 Bad Request","Informe volume de 0 a 100 ou mic_gain_percent de 50 a 250");
+    xSemaphoreTake(s_url_mutex, portMAX_DELAY);
+    if (volume) {
+        if (juvenal_speaker_get_volume() != value) {
+            juvenal_speaker_set_volume(value);
+            s_volume_revision.fetch_add(1);
+        }
+    } else if (s_mic_gain.exchange(value) != value) {
+        s_mic_revision.fetch_add(1);
     }
+    xSemaphoreGive(s_url_mutex);
     // Flash/NVS so entre interacoes; nunca dentro do callback I2S.
-    return json(req,"200 OK","{\"message\":\"Volume aplicado. Sera salvo quando o Juvenal estiver livre.\"}");
+    return json(req,"200 OK", volume ?
+        "{\"message\":\"Volume aplicado. Sera salvo quando o Juvenal estiver livre.\"}" :
+        "{\"message\":\"Ganho ajustado para a proxima escuta.\"}");
 }
 
 static esp_err_t post_start(httpd_req_t *req)
@@ -267,14 +362,18 @@ static esp_err_t post_send(httpd_req_t *req)
 static esp_err_t get_status(httpd_req_t *req)
 {
     if(!authenticated(req))return ESP_OK;
-    char buf[1024];juvenal_capture_web_status(buf,sizeof(buf));
+    char buf[1152];juvenal_capture_web_status(buf,sizeof(buf));
     const size_t used = std::strlen(buf);
     if (!used || buf[used - 1] != '}') return error(req,"500 Internal Server Error","Status indisponivel");
+    char gain[128];
+    mic_gain_status(gain, sizeof(gain));
     const int count = std::snprintf(buf + used - 1, sizeof(buf) - used + 1,
-        ",\"volume\":%u,\"volume_saved\":%s,\"boot_state\":\"%s\"}",
+        ",\"volume\":%u,\"volume_saved\":%s,\"boot_state\":\"%s\","
+        "\"sleep_timeout_seconds\":%u,\"sleep_timeout_saved\":%s,\"mic_gain\":%s}",
         juvenal_speaker_get_volume(),
         s_volume_revision.load() == s_volume_saved.load() ? "true" : "false",
-        juvenal_led_state_name());
+        juvenal_led_state_name(), juvenal_face_get_sleep_timeout(),
+        s_sleep_revision.load() == s_sleep_saved.load() ? "true" : "false", gain);
     if (count < 0 || size_t(count) >= sizeof(buf) - used + 1)
         return error(req,"500 Internal Server Error","Status excedeu limite");
     return json(req,"200 OK",buf);
@@ -295,11 +394,15 @@ static esp_err_t get_audio(httpd_req_t *req)
     }
     return httpd_resp_send_chunk(req,nullptr,0);
 }
-static void add_uri(const char *path,httpd_method_t method,esp_err_t(*cb)(httpd_req_t*))
+static esp_err_t add_uri(const char *path,httpd_method_t method,esp_err_t(*cb)(httpd_req_t*), bool required = true)
 {
     httpd_uri_t uri={};uri.uri=path;uri.method=method;uri.handler=cb;
     esp_err_t err=httpd_register_uri_handler(s_server,&uri);
-    if(err!=ESP_OK) { s_routes_error = err; ESP_LOGE(TAG,"Rota %s falhou: %s",path,esp_err_to_name(err)); }
+    if(err!=ESP_OK) {
+        if (required) s_routes_error = err;
+        ESP_LOGW(TAG,"Rota %s falhou: %s",path,esp_err_to_name(err));
+    }
+    return err;
 }
 } // namespace
 
@@ -319,9 +422,22 @@ extern "C" esp_err_t juvenal_web_init(void)
         len = sizeof(saved);
         if (nvs_get_str(nvs,"ws_url",saved,&len) == ESP_OK && juvenal_web_valid_ws_url(saved))
             std::snprintf(s_ws_url,sizeof(s_ws_url),"%s",saved);
+        uint8_t saved_events = 0;
+        const esp_err_t events_result = nvs_get_u8(nvs, "events_on", &saved_events);
+        if (events_result == ESP_OK && saved_events <= 1)
+            s_events_enabled.store(saved_events != 0);
+        else if (events_result != ESP_ERR_NVS_NOT_FOUND)
+            s_events_enabled.store(false);
         uint8_t saved_volume = 100;
         if (nvs_get_u8(nvs, "volume", &saved_volume) == ESP_OK && saved_volume <= 100)
             juvenal_speaker_set_volume(saved_volume);
+        uint16_t saved_gain;
+        if (nvs_get_u16(nvs, "mic_gain", &saved_gain) == ESP_OK &&
+            saved_gain >= MIC_GAIN_MIN && saved_gain <= MIC_GAIN_MAX)
+            s_mic_gain.store(saved_gain);
+        uint32_t saved_sleep_seconds;
+        if (nvs_get_u32(nvs, "sleep_sec", &saved_sleep_seconds) == ESP_OK)
+            juvenal_face_set_sleep_timeout(saved_sleep_seconds);
         nvs_close(nvs);
     }
     return ESP_OK;
@@ -419,12 +535,16 @@ extern "C" esp_err_t juvenal_web_start(void)
     }
     httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();
     cfg.server_port=80;
-    cfg.max_uri_handlers=13;
+    cfg.max_uri_handlers=15;
     cfg.stack_size=8192;
     cfg.lru_purge_enable=true;
     cfg.recv_wait_timeout=10;
     cfg.send_wait_timeout=20;
     esp_err_t err=httpd_start(&s_server,&cfg);
+    if (err == ESP_ERR_HTTPD_ALLOC_MEM || err == ESP_ERR_HTTPD_TASK) {
+        cfg.max_uri_handlers=13;
+        err=httpd_start(&s_server,&cfg);
+    }
     if(err!=ESP_OK){ESP_LOGE(TAG,"Servidor web falhou: %s",esp_err_to_name(err));return err;}
     add_uri("/",HTTP_GET,get_home);
     add_uri("/api/config",HTTP_GET,get_config);
@@ -440,41 +560,93 @@ extern "C" esp_err_t juvenal_web_start(void)
     add_uri("/api/volume",HTTP_GET,get_volume);
     add_uri("/api/volume",HTTP_POST,post_volume);
     if (s_routes_error != ESP_OK) { httpd_stop(s_server); s_server = nullptr; return s_routes_error; }
+    if (cfg.max_uri_handlers > 13 && add_uri("/api/events",HTTP_GET,get_events_config,false) == ESP_OK &&
+        add_uri("/api/events",HTTP_POST,post_events_config,false) != ESP_OK)
+        httpd_unregister_uri_handler(s_server, "/api/events", HTTP_GET);
     ESP_LOGI(TAG,"Painel web LAN pronto: HTTP porta 80 (Basic Auth; NAO publicar na Internet)");
     return ESP_OK;
 }
 
 extern "C" bool juvenal_web_settings_pending(void)
 {
-    return s_volume_revision.load() != s_volume_saved.load() || s_ws_revision.load() != s_ws_saved.load();
+    return s_volume_revision.load() != s_volume_saved.load() || s_ws_revision.load() != s_ws_saved.load() ||
+           s_mic_revision.load() != s_mic_saved.load() ||
+           s_sleep_revision.load() != s_sleep_saved.load() ||
+           s_events_revision.load() != s_events_attempted.load();
 }
 
-extern "C" void juvenal_web_flush_settings(void)
+extern "C" bool juvenal_web_events_enabled(void) { return s_events_enabled.load(); }
+extern "C" float juvenal_web_mic_gain_factor(void)
 {
-    const unsigned revision = s_volume_revision.load();
+    const unsigned gain = s_mic_gain.load(std::memory_order_relaxed);
+    return gain == MIC_GAIN_DEFAULT ? 1.6f : gain / 100.0f;
+}
+
+static void flush_base_settings()
+{
     char ws_url[URL_MAX + 1];
     xSemaphoreTake(s_url_mutex,portMAX_DELAY);
+    const unsigned revision = s_volume_revision.load();
+    const uint8_t value = static_cast<uint8_t>(juvenal_speaker_get_volume());
+    const unsigned mic_revision = s_mic_revision.load();
+    const uint16_t gain = static_cast<uint16_t>(s_mic_gain.load());
     const unsigned ws_revision = s_ws_revision.load();
+    const unsigned sleep_revision = s_sleep_revision.load();
+    const uint32_t sleep_seconds = juvenal_face_get_sleep_timeout();
     std::snprintf(ws_url,sizeof(ws_url),"%s",s_ws_url);
     xSemaphoreGive(s_url_mutex);
     const TickType_t now = xTaskGetTickCount();
-    if ((revision == s_volume_saved.load() && ws_revision == s_ws_saved.load()) || juvenal_ws_active() ||
+    if ((revision == s_volume_saved.load() && ws_revision == s_ws_saved.load() &&
+         mic_revision == s_mic_saved.load() &&
+         sleep_revision == s_sleep_saved.load()) ||
         now - s_volume_attempt < pdMS_TO_TICKS(2000)) return;
     s_volume_attempt = now;
-    const uint8_t value = static_cast<uint8_t>(juvenal_speaker_get_volume());
     nvs_handle_t handle;
     esp_err_t result = nvs_open("juvenal_web", NVS_READWRITE, &handle);
     if (result == ESP_OK) {
-        result = nvs_set_u8(handle, "volume", value);
+        if (revision != s_volume_saved.load()) result = nvs_set_u8(handle, "volume", value);
+        if (result == ESP_OK && mic_revision != s_mic_saved.load()) {
+            result = gain == MIC_GAIN_DEFAULT ? nvs_erase_key(handle, "mic_gain") :
+                     nvs_set_u16(handle, "mic_gain", gain);
+            if (result == ESP_ERR_NVS_NOT_FOUND) result = ESP_OK;
+        }
         if (result == ESP_OK && ws_revision != s_ws_saved.load()) {
             result = ws_url[0] ? nvs_set_str(handle,"ws_url",ws_url) : nvs_erase_key(handle,"ws_url");
             if (result == ESP_ERR_NVS_NOT_FOUND) result = ESP_OK;
         }
+        if (result == ESP_OK && sleep_revision != s_sleep_saved.load())
+            result = nvs_set_u32(handle, "sleep_sec", sleep_seconds);
         if (result == ESP_OK) result = nvs_commit(handle);
         nvs_close(handle);
     }
     if (result == ESP_OK) {
         s_volume_saved.store(revision); s_ws_saved.store(ws_revision);
-        ESP_LOGI(TAG,"Configuracao local persistida (volume/WS)");
+        s_mic_saved.store(mic_revision);
+        s_sleep_saved.store(sleep_revision);
+        ESP_LOGI(TAG,"Configuracao local persistida (volume/ganho/WS/repouso)");
     } else ESP_LOGW(TAG, "Configuracao aplicada; persistencia pendente: %s", esp_err_to_name(result));
+}
+
+extern "C" void juvenal_web_flush_settings(void)
+{
+    if (juvenal_ws_active()) return;
+    flush_base_settings();
+
+    xSemaphoreTake(s_url_mutex,portMAX_DELAY);
+    const unsigned revision = s_events_revision.load();
+    const bool enabled = s_events_enabled.load();
+    xSemaphoreGive(s_url_mutex);
+    if (revision == s_events_attempted.load()) return;
+
+    nvs_handle_t handle;
+    esp_err_t result = nvs_open("juvenal_web", NVS_READWRITE, &handle);
+    if (result == ESP_OK) {
+        result = nvs_set_u8(handle, "events_on", enabled ? 1 : 0);
+        if (result == ESP_OK) result = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (result == ESP_OK) s_events_saved.store(revision);
+    else ESP_LOGW(TAG, "Opcao de eventos nao persistida: %s", esp_err_to_name(result));
+    // Uma falha nos eventos não deve reservar o estado de configuração repetidamente.
+    s_events_attempted.store(revision);
 }

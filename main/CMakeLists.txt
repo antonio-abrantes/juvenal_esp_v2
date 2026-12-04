@@ -1,6 +1,6 @@
 ﻿idf_component_register(
-    SRCS "juvenal_main.cpp" "juvenal_face_neutral.c" "juvenal_web.cpp"
-         "juvenal_ws.cpp" "juvenal_speaker.cpp" "juvenal_led.c"
+    SRCS "juvenal_events.cpp" "juvenal_main.cpp" "juvenal_face_neutral.c" "juvenal_web.cpp"
+         "juvenal_ws.cpp" "juvenal_speaker.cpp" "juvenal_led.c" "juvenal_events.cpp"
     INCLUDE_DIRS "."
     EMBED_FILES "juvehnal.tflite"
     EMBED_TXTFILES "juvenal_web.html"
