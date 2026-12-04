@@ -27,6 +27,7 @@ bool juvenal_web_set_url(const char *url);
 bool juvenal_web_valid_ws_url(const char *url);
 void juvenal_web_get_ws_url(char *out, size_t size);
 bool juvenal_web_set_ws_url(const char *url);
+float juvenal_web_mic_gain_factor(void);
 
 #ifdef __cplusplus
 }

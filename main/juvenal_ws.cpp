@@ -374,7 +374,7 @@ static void worker(void *)
         size_t sent_samples = 0;
         int64_t next_input_log = started + 2000000;
         uint32_t last_credit = 0;
-        float last_x = 0, last_y = 0;
+        float last_x = 0, last_y = 0, mic_gain = 1.6f;
         while (!fault.load() && !terminal.load()) {
             const int64_t now = esp_timer_get_time();
             // Somente protecao da abertura; inatividade de conversa pertence ao Python.
@@ -407,6 +407,7 @@ static void worker(void *)
                 stop_input.store(false);
                 output_bytes.store(0);
                 speech_reported = false;
+                mic_gain = juvenal_web_mic_gain_factor();
                 stage.store(Stage::LISTENING, std::memory_order_release);
                 capture.store(true, std::memory_order_release);
                 cJSON *payload = cJSON_CreateObject();
@@ -447,7 +448,7 @@ static void worker(void *)
                         const float x = buffer[(read_at + i) % capacity];
                         const float y = 0.9695f * (last_y + x - last_x);
                         last_x = x; last_y = y;
-                        const int value = static_cast<int>(std::lrintf(y * 1.6f));
+                        const int value = static_cast<int>(std::lrintf(y * mic_gain));
                         pcm[i] = static_cast<int16_t>(std::max(-32768, std::min(32767, value)));
                     }
                     if (!speech_reported) {

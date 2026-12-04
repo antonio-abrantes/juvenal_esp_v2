@@ -8,6 +8,8 @@ Este firmware se integra ao **[Juvenal Server — juvenal_esp_v2_server](https:/
 
 O servidor recebe o áudio do ESP32 por WebSocket, transcreve a fala com Parakeet ou faster-whisper, consulta o provedor de IA e mantém o contexto e a persona do Juvenal. Conforme a configuração, sintetiza a resposta com Piper e devolve PCM ao ESP32, reproduz no próprio servidor ou entrega texto a um endpoint HTTP. Também controla a continuidade da conversa e seu timeout de inatividade.
 
+No painel do servidor, **Ao Vivo** acompanha a conversa e mostra o nível e a saturação do microfone durante a captura. **Automações** envia avisos falados e expressões ao ESP32. Personalidade, perfis de IA, conhecimento cadastrado, memória de ações do Home Assistant e diagnóstico são administrados no servidor. [Painel do Juvenal Server](https://github.com/antonio-abrantes/juvenal_esp_v2_server#painel-do-servidor)
+
 Para usar o modo conversacional WebSocket/TTS, execute o servidor e configure sua URL e a credencial do dispositivo no firmware. O ESP32 cuida da wake word local, captura do microfone, reprodução I2S, tela e LED; o servidor cuida de STT, IA e TTS. Os projetos têm repositórios independentes; a pasta local do backend neste workspace é projects/juvenal_server.
 
 ### Como tudo se conecta
@@ -40,6 +42,7 @@ Ativação, modo e credenciais HASS_* ficam no .env privado do Python; alternar 
 | Retorno PCM e driver MAX98357A | Três respostas com playback confirmado e retorno à espera; qualidade e cenários de falha ainda sem avaliação abrangente |
 | Painel/manual WAV herdados seletivamente da v0.4 | Portados/adaptados; regressão manual completa pendente |
 | Boot LED, volume e boca por PCM | LEDs e boca aprovados na placa; volume/persistência sem aceite específico |
+| Ganho digital configurável e restauração do padrão | Implementados no firmware e no Ao Vivo do servidor. Compilação, gravação e validação desta revisão na placa ficam para depois. |
 | Home Assistant via servidor Python | Etapa concluída por aceite do usuário; sem alteração de firmware para ativar/alternar modos |
 
 A etapa Home Assistant/persona foi concluída no servidor. A fase03 mantém pendências próprias de robustez/operação; os aceites relatados de áudio, continuidade, LED e boca estão separados de volume e cenários negativos ainda não detalhados. A Visualv0.4 experimental continua separada. AGENTS.md e os guias históricos da v0.1.0 registram a baseline; este README e o [guia de integração](docs/10-integracao-servidor-ws.md) descrevem o código corrente.
@@ -50,13 +53,22 @@ Na espera, MicroWakeWord reconhece Juvenal no próprio ESP e não há WS aberto.
 
 O servidor seleciona um único destino: endpoint textual, áudio local ou PCM de retorno ao ESP. A primeira configuração preservou endpoint; o usuário posteriormente selecionou esp32 e desligou a captura local do Windows. O firmware privado habilita TX para a montagem validada. Áudio retorna nos turnos destinados ao ESP, incluindo respostas da API HA; o modo textual HA delega a fala ao receptor. O painel do ESP mantém gravação, escuta/download, descarte, envio manual WAV/HTTP e diagnósticos. Há formulários separados para o servidor WebSocket e o webhook WAV de diagnóstico; nenhum deles altera a saída textual do Python. Uma mesma wake não envia pelos dois transportes.
 
-### Inicialização, painel e volume
+### Inicialização e painel local do ESP32
 
 LED amarelo piscando ao iniciar/conectar; verde por cerca de2s quando recursos locais, primeiro PCM e Wi-Fi estiverem prontos; depois a lógica normal. Falhas detectáveis ficam em vermelho piscando, inclusive Wi-Fi perdido. A recuperação da rede repete a confirmação verde. O prazo de30s sinaliza falha de inicialização pendente e não limita captura de voz. O controlador do LED é independente do LCD/LVGL.
 
-No IP do último log, abra [o painel do ESP](http://192.168.100.50/), porta80, usando o usuário e a senha já definidos no header privado main/juvenal_web_credentials.h. Não colocar credenciais no HTML ou em documentos públicos. O painel do Python é outro serviço, na porta8000.
+Abra `http://IP_DO_ESP32` na porta `80`, usando o endereço mostrado no log serial e as credenciais de `main/juvenal_web_credentials.h`. O painel do servidor Python usa a porta `8000` por padrão.
 
-O controle Volume do alto-falante permite0–100% (0=mudo;100=PCM original). Aplica durante reprodução e salva na NVS entre interações; aguarde a indicação Salvo no ESP32 antes de reiniciar para preservar o último ajuste. Não muda ganho do microfone. A boca usa o nível do PCM após volume, publicado quando o descritor DMA termina; LVGL atualiza localmente a cada50ms, sem chamada ao LLM. Silêncio/mute fecha a boca; término/cancelamento restaura a pose. O usuário confirmou os LEDs de inicialização e a boca na placa; volume e persistência ainda não receberam aceite específico.
+| Controle | Função |
+|---|---|
+| **Volume do alto-falante** | Ajusta a saída do MAX98357A de 0 a 100%. O nível do áudio reproduzido também movimenta a boca na tela. |
+| **Ganho do microfone** | Ajusta o ganho digital da conversa WebSocket de 0,50× a 2,50×. O valor passa a valer na próxima escuta. **Restaurar padrão** volta a 1,60×, o mesmo ganho fixo da versão anterior. |
+| **Servidor de voz – WebSocket** | Configura a URL de conversa. **Usar padrão do firmware** retoma o endereço definido ao compilar. |
+| **Eventos do servidor** | Ativa a conexão usada para receber avisos falados e expressões. |
+| **Repouso do rosto** | Define quanto tempo a tela espera antes de entrar em repouso. |
+| **Webhook WAV e teste do microfone** | Configura o destino de diagnóstico e permite gravar até seis segundos, ouvir, baixar, enviar ou descartar o WAV. O teste usa seu ganho fixo. |
+
+Volume e ganho são salvos na NVS entre interações. Aguarde **Salvo no ESP32** antes de reiniciar a placa. Os dois ajustes também estão disponíveis no **Ao Vivo** quando o servidor tem o IPv4 e as credenciais do painel da placa. O MicroWakeWord recebe o áudio original. [Configuração de áudio no servidor](https://github.com/antonio-abrantes/juvenal_esp_v2_server/blob/develop/docs/esp32-websocket-mic.md#áudio-no-ao-vivo)
 
 ### Repouso do rosto
 
@@ -146,7 +158,7 @@ main/idf_component.yml fixa led_strip 3.1.1, GC9A01 2.0.0, esp_lvgl_port 2.9.0, 
 
 juvenal_led.c/.h foi integrado ao build como único controlador físico do LED; não há duas tarefas disputando GPIO48. project() e binário podem continuar hello_world, nome histórico do exemplo ESP-IDF.
 
-MicroWakeWord permanece dono exclusivo do I2S_NUM_0 RX; subscribe compartilha áudio sem segundo capturador. O callback não faz rede/LVGL. O worker aplica HPF 80 Hz e ganho 1,6× uma única vez. A memória já reservada ao WAV é reutilizada no WS como ring produtor/consumidor: cada bloco enviado libera espaço para o próximo. Não há gravação WS limitada a seis segundos. O servidor encerra fala pelo VAD; limites configuráveis de proteção e falha real de rede/fila abortam sem processar comando truncado. O WAV de diagnóstico/legado mantém seu limite próprio.
+O MicroWakeWord controla o RX `I2S_NUM_0` e compartilha o PCM com a captura. Na conversa WebSocket, o worker aplica HPF de 80 Hz e o ganho selecionado no início da escuta, com 1,60× por padrão. O WebSocket reaproveita o buffer circular do WAV e libera cada bloco após o envio. O servidor encerra a fala pelo VAD. O limite de seis segundos vale para o WAV de diagnóstico.
 
 Consulte o [guia WS/servidor e aceite manual](docs/10-integracao-servidor-ws.md), o [ambiente ESP-IDF](docs/03-preparacao-do-ambiente.md) e o [índice histórico](docs/README.md). Reprodução integrada, continuidade, LEDs e boca têm confirmação do usuário; recuperação de falhas, volume/persistência e demais verificações específicas permanecem separadas. Veja [fiação completa](docs/02-hardware-e-ligacoes.md) e [restauração da v0.4](docs/10-integracao-servidor-ws.md#restaurar-o-firmware-visual-v04).
 

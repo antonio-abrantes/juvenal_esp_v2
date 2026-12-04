@@ -38,6 +38,11 @@ button.secondary{background:#254652;color:#e8f9fb}button.danger{background:#7834
 <input id="volume" type="range" min="0" max="100" step="1" value="100">
 <div class="row"><button id="applyVolume">Aplicar volume</button><span id="volumeSaved" class="pill">Consultando...</span></div>
 <p>0% silencia o MAX98357A; 100% mantém o nível original. O ajuste atua somente na saída do ESP32. É aplicado durante a reprodução e salvo após a interação, sem escrever na flash enquanto o áudio toca.</p></section>
+<section class="card"><h2>Ganho do microfone</h2>
+<label for="micGain">Ganho na conversa <output id="micGainValue" for="micGain">—</output></label>
+<input id="micGain" type="range" step="1" aria-describedby="micGainHelp" disabled>
+<div class="row"><button id="applyMicGain" disabled>Aplicar ganho</button><button id="resetMicGain" class="secondary" disabled>Restaurar padrão</button><span id="micGainSaved" class="pill">Consultando...</span></div>
+<p id="micGainHelp">Vale a partir da próxima escuta da conversa. A gravação de teste nesta página usa o ganho fixo do WAV.</p></section>
 <section class="card"><h2>Repouso do rosto</h2>
 <label for="sleepTimeout">Tempo em espera antes de dormir (segundos)</label>
 <input id="sleepTimeout" type="number" min="1" max="86400" step="1" required disabled>
@@ -66,6 +71,8 @@ button.secondary{background:#254652;color:#e8f9fb}button.danger{background:#7834
 <script>
 const $=id=>document.getElementById(id);
 let volumeDirty=false, volumeSaving=false, wsSaving=false;
+let micGain=null, micGainDraft=null, micGainSaving=false;
+const gainNumber=new Intl.NumberFormat('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
 let sleepTimeoutDirty=false, sleepTimeoutSaving=false;
 let wsPollAt=0;
 let eventsPolling=false, eventsSaving=false;
@@ -79,6 +86,24 @@ const api=async(path,method='GET',data=null)=>{
  return json;
 };
 function note(t){$('notice').textContent=t}
+function renderMicGain(){
+ const input=$('micGain');
+ input.disabled=micGainSaving||!micGain;
+ $('applyMicGain').disabled=micGainSaving||!micGain||micGainDraft===null;
+ $('resetMicGain').disabled=micGainSaving||!micGain||(micGain.percent===micGain.default&&micGainDraft===null);
+ if(!micGain){
+  $('micGainValue').value='—';
+  $('micGainSaved').textContent='Consultando...';
+  return;
+ }
+ input.min=micGain.min;
+ input.max=micGain.max;
+ input.value=micGainDraft??micGain.percent;
+ $('micGainValue').value=gainNumber.format(Number(input.value)/100)+'×';
+ const message=micGainDraft!==null?'Ajuste pendente':
+  micGain.persisted?'Salvo no ESP32':'Aguardando salvar no ESP32';
+ $('micGainSaved').textContent=message;
+}
 function controls(){
  $('start').disabled=busy||phase!=='idle';$('stop').disabled=busy||phase!=='recording';
  $('preview').disabled=busy||phase!=='ready';$('download').disabled=busy||phase!=='ready';$('send').disabled=busy||phase!=='ready';
@@ -122,6 +147,11 @@ async function poll(){
  polling=true;
  try{
   const r=await api('/api/status');phase=r.phase;
+  if(!micGainSaving){
+   micGain=r.mic_gain||null;
+   if(micGain&&micGainDraft===micGain.percent)micGainDraft=null;
+   renderMicGain();
+  }
   if(!wsSaving&&Date.now()-wsPollAt>2000){
    wsPollAt=Date.now();
    const cfg=await api('/api/ws');
@@ -172,6 +202,31 @@ const act=async(path,data=null)=>{busy=true;controls();try{
  }
 }catch(e){note('Erro: '+e.message)}finally{busy=false;await poll()}}
 $('volume').oninput=()=>{volumeDirty=true;$('volumeValue').textContent=$('volume').value+'%';$('volumeSaved').textContent='Ajuste ainda não aplicado'};
+$('micGain').oninput=()=>{
+ const selected=$('micGain').valueAsNumber;
+ micGainDraft=selected===micGain.percent?null:selected;
+ renderMicGain();
+};
+async function saveMicGain(value){
+ if(micGainSaving||!micGain)return;
+ micGainSaving=true;
+ renderMicGain();
+ try{
+  await api('/api/volume','POST',{mic_gain_percent:value});
+  micGain=null;
+  const status=await api('/api/volume');
+  micGain=status.mic_gain||null;
+  if(micGain?.percent===value){
+   micGainDraft=null;
+   note(value===micGain.default?'Ganho padrão restaurado para a próxima escuta.':'Ganho ajustado para a próxima escuta.');
+  }else{
+   note('O ESP32 retornou outro valor de ganho. Confira o ajuste atual.');
+  }
+ }catch(e){note('Falha ao confirmar o ganho: '+e.message)}
+ finally{micGainSaving=false;renderMicGain();await poll()}
+}
+$('applyMicGain').onclick=()=>saveMicGain(micGainDraft);
+$('resetMicGain').onclick=()=>{if(micGain)saveMicGain(micGain.default)};
 $('eventsEnabled').onchange=()=>{
  $('eventsEnabled').dataset.dirty='1';$('eventsSaved').textContent='Ajuste ainda não aplicado';
 };
