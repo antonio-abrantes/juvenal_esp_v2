@@ -264,7 +264,8 @@ bool handle(esp_websocket_client_handle_t client, const cJSON *root, bool &ready
             activate_phase();
             remember(reservation.job);
             juvenal_face_expression_set(reservation.expression, true);
-            reservation.deadline = esp_timer_get_time() + 4 * SECOND;
+            reservation.deadline = esp_timer_get_time() + 2 * SECOND +
+                                   static_cast<int64_t>(juvenal_face_reaction_duration_ms(reservation.expression)) * 1000;
         }
         return true;
     }
@@ -287,7 +288,8 @@ bool poll_reaction(esp_websocket_client_handle_t client, Reservation &reservatio
 {
     if (!reservation.proceed || reservation.audio) return true;
     if (!reservation.visible_until && juvenal_face_expression_presented())
-        reservation.visible_until = now + 2 * SECOND;
+        reservation.visible_until = now +
+            static_cast<int64_t>(juvenal_face_reaction_duration_ms(reservation.expression)) * 1000;
     const bool completed = reservation.visible_until && now >= reservation.visible_until;
     if (!completed && now < reservation.deadline) return true;
     char reply[128];

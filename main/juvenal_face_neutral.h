@@ -30,6 +30,7 @@ unsigned juvenal_face_get_sleep_timeout(void);
 /* Expressoes pedidas por eventos, independentes do estado operacional e do LED. */
 const char *juvenal_face_expression_name(unsigned index);
 int juvenal_face_expression_id(const char *name);
+unsigned juvenal_face_reaction_duration_ms(int index);
 void juvenal_face_expression_set(int index, bool visual_only);
 bool juvenal_face_expression_presented(void);
 
