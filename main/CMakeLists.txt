@@ -9,6 +9,7 @@
              esp_lcd esp_driver_spi esp_timer
              espressif__esp_lcd_gc9a01 espressif__esp_lvgl_port lvgl__lvgl
              espressif__esp_websocket_client
+    PRIV_REQUIRES esp_driver_ledc esp_driver_gpio
 )
 
 

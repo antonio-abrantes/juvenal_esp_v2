@@ -83,6 +83,7 @@ typedef enum {
 
 static portMUX_TYPE s_event_mux = portMUX_INITIALIZER_UNLOCKED;
 static int s_event;
+static bool s_display_paused;
 static bool s_is_sleeping;
 static unsigned s_sleep_timeout_seconds = JUVENAL_SLEEP_TIMEOUT_SECONDS;
 static int s_requested_expression = -1;
@@ -249,6 +250,14 @@ void juvenal_face_event(juvenal_face_event_t event)
     } else {
         s_event = (int)event;
     }
+    taskEXIT_CRITICAL(&s_event_mux);
+}
+
+void juvenal_face_set_paused(bool paused)
+{
+    taskENTER_CRITICAL(&s_event_mux);
+    s_display_paused = paused;
+    s_event = JUVENAL_FACE_IDLE;
     taskEXIT_CRITICAL(&s_event_mux);
 }
 
@@ -506,9 +515,10 @@ static void draw_expression_mouth(const expression_t *expression, int lift, bool
     }
 }
 
-static void animate_face(uint32_t now)
+static void animate_face(uint32_t now, bool paused)
 {
-    update_idle_random(now);
+    const face_pose_t pose = paused ? POSE_SLEEP : s_pose;
+    if (!paused) update_idle_random(now);
     int eye_w = 63;
     int eye_h = 71;
     int eye_y = 72;
@@ -522,13 +532,13 @@ static void animate_face(uint32_t now)
     bool sad_brows = false;
     bool sleeping = false;
     bool wink_left = false;
-    const expression_t *expression = s_expression >= 0 ? &EXPRESSIONS[s_expression] : NULL;
+    const expression_t *expression = !paused && s_expression >= 0 ? &EXPRESSIONS[s_expression] : NULL;
     const uint32_t elapsed = now - s_pose_since;
     const uint32_t face_elapsed = now - s_expression_since;
     const bool eye_twitch = expression && expression->motion == MOTION_EYE_TWITCH;
 
     /* Movimento ocular continuo por aproximacao, sem saltos mecanicos. */
-    if (s_pose == POSE_IDLE) {
+    if (pose == POSE_IDLE) {
         s_gaze_x += ((float)s_target_x - s_gaze_x) * 0.19f;
         s_gaze_y += ((float)s_target_y - s_gaze_y) * 0.19f;
         gx = (int)(s_gaze_x + (s_gaze_x >= 0 ? 0.5f : -0.5f));
@@ -543,7 +553,7 @@ static void animate_face(uint32_t now)
         gy = (int)s_gaze_y;
     }
 
-    switch (s_pose) {
+    switch (pose) {
     case POSE_SLEEP:
         sleeping = true;
         show_brows = false;
@@ -642,7 +652,7 @@ static void animate_face(uint32_t now)
             const uint32_t blink = (face_elapsed + 1600U) % 3100U;
             if (blink < 170U) blink_h = eyelid_height(blink, eye_h);
         }
-    } else if (s_pose == POSE_IDLE) {
+    } else if (pose == POSE_IDLE) {
         /* Atualizacao de blink: janela em torno do ultimo disparo.
            s_blink_at aponta para a PROXIMA piscada, por isso precisamos
            guardar inicio da ultima em variavel separada (abaixo). */
@@ -697,9 +707,9 @@ static void animate_face(uint32_t now)
     const uint32_t color = expression && expression->tint ? expression->tint : sleeping ? CLR_SLEEP : CLR_EYES;
     lv_obj_set_style_bg_color(s_eyes[0], lv_color_hex(color), 0);
     lv_obj_set_style_bg_color(s_eyes[1], lv_color_hex(color), 0);
-    lv_obj_set_style_line_color(s_mouth, lv_color_hex(!expression && s_pose == POSE_ERROR ? CLR_SAD : CLR_MOUTH), 0);
+    lv_obj_set_style_line_color(s_mouth, lv_color_hex(!expression && pose == POSE_ERROR ? CLR_SAD : CLR_MOUTH), 0);
     bool playing = false;
-    const unsigned amplitude = juvenal_speaker_played_level(&playing);
+    const unsigned amplitude = paused ? 0 : juvenal_speaker_played_level(&playing);
     float target = amplitude < 80 ? 0.0f : (float)amplitude / 6000.0f;
     if (target > 1.0f) target = 1.0f;
     if (!playing) s_audio_open = 0.0f;
@@ -732,6 +742,7 @@ static void face_timer_cb(lv_timer_t *timer)
     taskENTER_CRITICAL(&s_event_mux);
     const int event = s_event;
     s_event = 0;
+    const bool paused = s_display_paused;
     const unsigned revision = s_expression_revision;
     const int expression = s_requested_expression;
     const bool visual_only = s_requested_visual_only;
@@ -764,16 +775,16 @@ static void face_timer_cb(lv_timer_t *timer)
         else if (s_pose == POSE_IDLE) s_idle_since_us = esp_timer_get_time();
     }
     /* A ultima piscada e atualizada somente ao agendar a proxima. */
-    if (s_pose == POSE_IDLE && (int32_t)(now - s_blink_at) >= 0) {
+    if (!paused && s_pose == POSE_IDLE && (int32_t)(now - s_blink_at) >= 0) {
         s_last_blink_start = now;
     }
-    update_pose(now);
+    if (!paused) update_pose(now);
     taskENTER_CRITICAL(&s_event_mux);
-    s_is_sleeping = s_expression < 0 && s_pose == POSE_SLEEP;
+    s_is_sleeping = !paused && s_expression < 0 && s_pose == POSE_SLEEP;
     taskEXIT_CRITICAL(&s_event_mux);
-    animate_face(now);
+    animate_face(now, paused);
     taskENTER_CRITICAL(&s_event_mux);
-    if (s_expression >= 0 && s_expression_revision == revision)
+    if (!paused && s_expression >= 0 && s_expression_revision == revision)
         s_expression_presented = true;
     taskEXIT_CRITICAL(&s_event_mux);
     update_led(now - s_pose_since);

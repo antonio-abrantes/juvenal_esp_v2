@@ -43,13 +43,14 @@ Ativação, modo e credenciais HASS_* ficam no .env privado do Python; alternar 
 | Painel/manual WAV herdados seletivamente da v0.4 | Portados/adaptados; regressão manual completa pendente |
 | Boot LED, volume e boca por PCM | LEDs e boca aprovados na placa; volume/persistência sem aceite específico |
 | Ganho digital configurável e restauração do padrão | Implementados no firmware e no Ao Vivo do servidor. Compilação, gravação e validação desta revisão na placa ficam para depois. |
+| Push button no GPIO1 e LED RGB externo | A montagem foi validada pelo usuário. O botão abriu a sessão com saudação e encerrou a escuta no servidor de desenvolvimento no Windows. Pausa e retomada também foram observadas na placa. |
 | Home Assistant via servidor Python | Etapa concluída por aceite do usuário; sem alteração de firmware para ativar/alternar modos |
 
 A etapa Home Assistant/persona foi concluída no servidor. A fase03 mantém pendências próprias de robustez/operação; os aceites relatados de áudio, continuidade, LED e boca estão separados de volume e cenários negativos ainda não detalhados. A Visualv0.4 experimental continua separada. AGENTS.md e os guias históricos da v0.1.0 registram a baseline; este README e o [guia de integração](docs/10-integracao-servidor-ws.md) descrevem o código corrente.
 
 ## Fluxo implementado
 
-Na espera, MicroWakeWord reconhece Juvenal no próprio ESP e não há WS aberto. Wake reserva o estado, pausa inferência, sinaliza três verdes e abre uma conexão autenticada. PCM16 mono 16 kHz segue para STT/IA no servidor; azul durante transmissão/processamento. Após a resposta, a escuta reabre na mesma conexão; inatividade configurada exclusivamente no servidor, despedida ou erro encerra e retorna à wake. Queda não provoca replay/reconexão automática.
+Na espera, o MicroWakeWord reconhece Juvenal no próprio ESP. A palavra de ativação reserva o estado, pausa a inferência, sinaliza três verdes e abre o WebSocket autenticado da conversa. PCM16 mono a 16 kHz segue para STT/IA no servidor. Após a resposta, a escuta reabre na mesma conexão. Inatividade, despedida, erro ou pedido pelo botão encerram a interação e liberam a detecção por voz. Os eventos em espera usam uma conexão própria quando habilitados.
 
 O servidor seleciona um único destino: endpoint textual, áudio local ou PCM de retorno ao ESP. A primeira configuração preservou endpoint; o usuário posteriormente selecionou esp32 e desligou a captura local do Windows. O firmware privado habilita TX para a montagem validada. Áudio retorna nos turnos destinados ao ESP, incluindo respostas da API HA; o modo textual HA delega a fala ao receptor. O painel do ESP mantém gravação, escuta/download, descarte, envio manual WAV/HTTP e diagnósticos. Há formulários separados para o servidor WebSocket e o webhook WAV de diagnóstico; nenhum deles altera a saída textual do Python. Uma mesma wake não envia pelos dois transportes.
 
@@ -66,6 +67,7 @@ Abra `http://IP_DO_ESP32` na porta `80`, usando o endereço mostrado no log seri
 | **Servidor de voz – WebSocket** | Configura a URL de conversa. **Usar padrão do firmware** retoma o endereço definido ao compilar. |
 | **Eventos do servidor** | Ativa a conexão usada para receber avisos falados e expressões. |
 | **Repouso do rosto** | Define quanto tempo a tela espera antes de entrar em repouso. |
+| **Botão GPIO1** | Exibe o nível da entrada e o total de apertos reconhecidos desde o boot. |
 | **Webhook WAV e teste do microfone** | Configura o destino de diagnóstico e permite gravar até seis segundos, ouvir, baixar, enviar ou descartar o WAV. O teste usa seu ganho fixo. |
 
 Volume e ganho são salvos na NVS entre interações. Aguarde **Salvo no ESP32** antes de reiniciar a placa. Os dois ajustes também estão disponíveis no **Ao Vivo** quando o servidor tem o IPv4 e as credenciais do painel da placa. O MicroWakeWord recebe o áudio original. [Configuração de áudio no servidor](https://github.com/antonio-abrantes/juvenal_esp_v2_server/blob/develop/docs/esp32-websocket-mic.md#áudio-no-ao-vivo)
@@ -111,6 +113,26 @@ Esquema funcional com a pinagem do projeto; a posição dos bornes no desenho n�
 
 **LED integrado:** WS2812/compatível endereçável, `GPIO48`. **Nunca alimentar o INMP441 em 5 V.** As cores identificam os fios *desta montagem*, não são um padrão de mercado. Veja [hardware e montagem](docs/02-hardware-e-ligacoes.md).
 
+### Botão e LED RGB opcionais
+
+O Juvenal pode ser montado apenas com o hardware do esquema principal. O botão acrescenta um controle manual. O RGB externo espelha o LED integrado e usa PWM para ajustar o brilho. Quando os acessórios estão desconectados, a palavra de ativação continua sendo a entrada da conversa e o LED integrado indica o estado.
+
+| Acessório | Ligação no ESP32-S3 |
+|---|---|
+| Push button momentâneo | Um terminal do contato em `GPIO1`, marcado `1`, e o outro em `GND`. O botão usa o pull-up interno. |
+| Módulo LED RGB de cátodo comum | `R` em `GPIO5`, `G` em `GPIO6`, `B` em `GPIO21` e `GND` no terra comum. Use os resistores do módulo. Um LED avulso precisa de um resistor em série por cor. |
+
+No botão de quatro pernas, meça em continuidade com a placa desligada. Use o par que fica aberto ao soltar e fecha ao apertar. [Desenho das ligações do botão](docs/ligacao-push-button-juvenal.png)
+
+| Gesto | Resultado |
+|---|---|
+| Toque curto em espera | Abre a conversa, toca uma saudação sintetizada e só então inicia a escuta. |
+| Toque curto durante a conversa | Encerra a escuta e descarta a captura parcial. Se o turno já estiver em processamento ou reprodução, aguarda sua conclusão. |
+| Segurar por 3 segundos | Entra em pausa após o turno em processamento ou reprodução, se houver. Os LEDs piscam roxo três vezes e apagam. |
+| Segurar por 3 segundos quando pausado | Os LEDs piscam roxo três vezes e o Juvenal volta a aguardar a palavra de ativação. |
+
+O botão requer uma versão do Juvenal Server que aceite a ativação por botão e tenha reprodução PCM no ESP disponível. Faça a validação no ambiente de desenvolvimento e promova a revisão validada à produção pelo repositório. [Protocolo e validação manual](docs/10-integracao-servidor-ws.md#ativação-e-encerramento-pelo-botão)
+
 ## Configuração privada
 
 Copie main/juvenal_secrets.example.h para main/juvenal_secrets.h e main/juvenal_web_credentials.example.h para main/juvenal_web_credentials.h apenas se os arquivos locais ainda não existirem. Os dois arquivos reais são ignorados pelo repositório; nunca force sua inclusão. Exemplos públicos estão vazios/desativados.
@@ -121,6 +143,7 @@ Copie main/juvenal_secrets.example.h para main/juvenal_secrets.h e main/juvenal_
 - Painel ESP: usuário/senha próprios; senha com pelo menos 12 caracteres. HTTP porta 80, somente rede privada protegida.
 - Diagnóstico WAV: JUVENAL_API_KEY e JUVENAL_WEBHOOK_URL próprios; o painel mantém override em NVS.
 - Speaker: GPIO15=BCLK, GPIO16=WS/LRC e GPIO17=DOUT/DIN. A montagem está validada e JUVENAL_SPEAKER_ENABLED=true no arquivo privado local; o exemplo público mantém ativação explícita false. MAX98357A recebe USB5V/GND comum, GAIN/SD soltos e SPK- nunca no GND.
+- Acessórios: `JUVENAL_BUTTON_ENABLED` e `JUVENAL_EXTERNAL_RGB_ENABLED` vêm como `true`. Para desabilitar um recurso e liberar seus GPIOs, defina a respectiva opção como `false` em `main/juvenal_secrets.h` e recompile. A desconexão física dos acessórios pode ser feita com a placa desligada, usando o firmware padrão.
 
 Se os arquivos privados já foram preparados neste workspace, preserve-os; confira apenas IP/porta se a rede mudar. O servidor precisa ser alcançável pelo ESP, sem localhost. WS sem TLS exige LAN protegida. WSS usa bundle de certificados e sincronização de relógio.
 
@@ -130,6 +153,7 @@ Abra terminal com ESP-IDF **5.4.4** ativado. A estrutura CMake e o target esp32s
 
 ~~~powershell
 Set-Location -LiteralPath 'C:\Projects\Juvenal_v2\projects\juvenal_esp'
+$env:IDF_TARGET = 'esp32s3'
 idf.py build
 idf.py -p COM5 flash monitor
 ~~~
@@ -148,7 +172,7 @@ main/idf_component.yml fixa led_strip 3.1.1, GC9A01 2.0.0, esp_lvgl_port 2.9.0, 
 | main/juvenal_ws.cpp/.h | Cliente v1, autenticação, captura/flow control, conexão por interação |
 | main/juvenal_speaker.cpp/.h | I2S_NUM_1 TX, ring de 16 KiB, créditos e confirmação depois do DMA |
 | main/juvenal_face_neutral.c/.h | GC9A01/LVGL, poses e boca pelo nível do PCM reproduzido |
-| main/juvenal_led.c/.h | Único proprietário do GPIO48/RMT; boot e cor normal publicada pela face |
+| main/juvenal_led.c/.h | LED integrado no GPIO48/RMT, RGB externo por PWM e sinalização de boot e pausa |
 | main/juvenal_web.cpp/.h/.html | Painel Basic, gravação manual, POST assíncrono e status |
 | main/juvenal_config.h / exemplos | Configuração privada opcional e defaults sem segredos |
 | main/juvehnal.tflite | Modelo original embarcado por EMBED_FILES, 63.520 bytes |
