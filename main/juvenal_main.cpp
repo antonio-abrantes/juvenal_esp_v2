@@ -26,6 +26,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
+#include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "esphome/components/i2s_audio/microphone/i2s_audio_microphone.h"
 #include "esphome/components/micro_wake_word/micro_wake_word.h"
@@ -56,11 +57,14 @@ static constexpr uint32_t SPEECH_RMS = 300;  // calibrar com logs
 static constexpr uint32_t SILENCE_RMS = 100; // pedido inicial; calibrar no ambiente
 static constexpr uint32_t VOICE_FRAMES_TO_START = 3;
 static constexpr uint32_t HTTP_TIMEOUT_MS = 12000;
+static constexpr gpio_num_t BUTTON_GPIO = GPIO_NUM_1;
+static constexpr int64_t BUTTON_DEBOUNCE_US = 30000;
+static constexpr int64_t BUTTON_HOLD_US = 3000000;
 static const char *TAG = "JUVENAL_HTTP";
 
 enum class Phase : uint8_t {
     IDLE, AUTO_PREPARING, RECORDING, SENDING, WEB_PREPARING, WEB_READY, WEB_CLOSING,
-    WS_ACTIVE, SETTINGS_SAVING, NOTIFICATION_PREPARING, NOTIFICATION_ACTIVE
+    WS_ACTIVE, SETTINGS_SAVING, NOTIFICATION_PREPARING, NOTIFICATION_ACTIVE, PAUSED, RESUMING
 };
 
 static esphome::i2s_audio::I2SAudioMicrophone s_mic;
@@ -68,6 +72,9 @@ static esphome::micro_wake_word::MicroWakeWord s_wake;
 static TaskHandle_t s_controller_task = nullptr;
 static uint8_t *s_wav = nullptr;
 static std::atomic<Phase> s_phase{Phase::IDLE};
+static std::atomic<bool> s_pause_requested{false};
+static std::atomic<bool> s_button_ready{false};
+static std::atomic<unsigned> s_button_presses{0};
 static std::atomic<bool> s_runtime_ready{false}, s_pcm_seen{false}, s_wifi_failed{false};
 static std::atomic<size_t> s_samples{0};
 static std::atomic<uint32_t> s_writers{0};
@@ -473,23 +480,29 @@ static void recorder_controller(void *)
     }
 }
 
+static void start_ws_voice(bool from_button)
+{
+    s_wake.pause();
+    s_phase.store(Phase::WS_ACTIVE, std::memory_order_release);
+    if (!from_button) juvenal_face_event(JUVENAL_FACE_WAKE);
+    if (!(from_button ? juvenal_ws_button_start() : juvenal_ws_wake())) {
+        s_wake.resume();
+        juvenal_face_event(JUVENAL_FACE_ERROR);
+        s_phase.store(Phase::IDLE, std::memory_order_release);
+    }
+}
+
 static void on_wake(const std::string &name)
 {
-    if (name != "juvehnal" || !s_runtime_ready.load(std::memory_order_acquire)) return;
+    if (name != "juvehnal" || s_pause_requested.load(std::memory_order_acquire) ||
+        !s_runtime_ready.load(std::memory_order_acquire)) return;
     // Reservar o estado ANTES de resetar campos compartilhados com o teste web.
     Phase expected = Phase::IDLE;
     if (!s_phase.compare_exchange_strong(expected, Phase::AUTO_PREPARING,
                                          std::memory_order_acq_rel)) return;
     if (JUVENAL_AUTO_TRANSPORT_WS) {
         ESP_LOGW(TAG, "Wake word DETECTADA: %s; transporte WS v1", name.c_str());
-        s_wake.pause();
-        s_phase.store(Phase::WS_ACTIVE, std::memory_order_release);
-        juvenal_face_event(JUVENAL_FACE_WAKE);
-        if (!juvenal_ws_wake()) {
-            s_wake.resume();
-            s_phase.store(Phase::IDLE, std::memory_order_release);
-            juvenal_face_event(JUVENAL_FACE_ERROR);
-        }
+        start_ws_voice(false);
         return;
     }
     s_samples.store(0, std::memory_order_relaxed);
@@ -503,12 +516,96 @@ static void on_wake(const std::string &name)
     ESP_LOGW(TAG, "Wake word DETECTADA: %s", name.c_str());
     xTaskNotifyGive(s_controller_task);
 }
+
+static void button_short_press()
+{
+    ESP_LOGI(TAG, "Botao: toque curto reconhecido");
+    if (s_pause_requested.load(std::memory_order_acquire)) return;
+    Phase phase = s_phase.load(std::memory_order_acquire);
+    if (phase == Phase::WS_ACTIVE) {
+        juvenal_ws_request_finish();
+        return;
+    }
+    if (phase != Phase::IDLE || !s_runtime_ready.load(std::memory_order_acquire) ||
+        !JUVENAL_AUTO_TRANSPORT_WS) return;
+    if (s_phase.compare_exchange_strong(phase, Phase::AUTO_PREPARING, std::memory_order_acq_rel)) {
+        start_ws_voice(true);
+    }
+}
+
+static void button_long_press()
+{
+    ESP_LOGI(TAG, "Botao: toque longo reconhecido");
+    if (s_phase.load(std::memory_order_acquire) == Phase::PAUSED) {
+        s_phase.store(Phase::RESUMING, std::memory_order_release);
+        juvenal_led_set_paused(false);
+    } else {
+        s_pause_requested.store(true, std::memory_order_release);
+    }
+}
+
+struct Button {
+    bool sample = false;
+    bool pressed = false;
+    bool long_press_sent = false;
+    int64_t changed_at = 0;
+    int64_t pressed_at = 0;
+};
+
+static void poll_button(Button &button)
+{
+    const int64_t now = esp_timer_get_time();
+    const bool sample = gpio_get_level(BUTTON_GPIO) == 0;
+    if (sample != button.sample) {
+        button.sample = sample;
+        button.changed_at = now;
+    }
+    if (sample != button.pressed && now - button.changed_at >= BUTTON_DEBOUNCE_US) {
+        button.pressed = sample;
+        if (sample) {
+            button.pressed_at = button.changed_at;
+            button.long_press_sent = false;
+            s_button_presses.fetch_add(1, std::memory_order_relaxed);
+            ESP_LOGI(TAG, "Botao: GPIO%d pressionado (nivel 0)", static_cast<int>(BUTTON_GPIO));
+        } else {
+            const int64_t held_us = button.changed_at - button.pressed_at;
+            ESP_LOGI(TAG, "Botao: GPIO%d solto (nivel 1), duracao=%lld ms",
+                     static_cast<int>(BUTTON_GPIO), static_cast<long long>(held_us / 1000));
+            if (!button.long_press_sent) {
+                if (held_us >= BUTTON_HOLD_US) button_long_press();
+                else button_short_press();
+            }
+        }
+    }
+    if (button.pressed && sample && !button.long_press_sent && now - button.pressed_at >= BUTTON_HOLD_US) {
+        button.long_press_sent = true;
+        button_long_press();
+    }
+
+    if (!s_pause_requested.load(std::memory_order_acquire)) return;
+    Phase phase = s_phase.load(std::memory_order_acquire);
+    if (phase == Phase::RESUMING && !juvenal_led_pause_transition_active()) {
+        s_wake.resume();
+        s_pause_requested.store(false, std::memory_order_release);
+        s_phase.store(Phase::IDLE, std::memory_order_release);
+        ESP_LOGI(TAG, "Pausa encerrada; aguardando Juvenal");
+    } else if (phase == Phase::WS_ACTIVE) {
+        juvenal_ws_request_finish();
+    } else if (phase == Phase::IDLE &&
+               s_phase.compare_exchange_strong(phase, Phase::PAUSED, std::memory_order_acq_rel)) {
+        s_wake.pause();
+        juvenal_face_event(JUVENAL_FACE_IDLE);
+        juvenal_led_set_paused(true);
+        ESP_LOGI(TAG, "Pausa ativada");
+    }
+}
 } // namespace
 
 // Ponte com o painel. Um unico WAV em PSRAM, sem segunda captura I2S.
 extern "C" bool juvenal_capture_web_start(void)
 {
-    if (!s_runtime_ready.load(std::memory_order_acquire)) return false;
+    if (!s_runtime_ready.load(std::memory_order_acquire) || s_pause_requested.load(std::memory_order_acquire))
+        return false;
     Phase expected = Phase::IDLE;
     if (!s_phase.compare_exchange_strong(expected, Phase::WEB_PREPARING,
                                          std::memory_order_acq_rel)) return false;
@@ -598,8 +695,10 @@ extern "C" void juvenal_capture_web_status(char *out, size_t size)
     const Phase p = s_phase.load(std::memory_order_acquire);
     const bool is_manual = s_web_mode.load(std::memory_order_acquire);
     const bool notification = p == Phase::NOTIFICATION_PREPARING || p == Phase::NOTIFICATION_ACTIVE;
+    const bool paused = p == Phase::PAUSED || p == Phase::RESUMING;
     const char *name = "idle";
-    if (p == Phase::RECORDING && is_manual) name = "recording";
+    if (paused) name = "paused";
+    else if (p == Phase::RECORDING && is_manual) name = "recording";
     else if (p == Phase::WEB_READY) name = "ready";
     else if (p == Phase::SENDING) name = "sending";
     else if (p == Phase::WEB_PREPARING || p == Phase::WEB_CLOSING ||
@@ -609,21 +708,24 @@ extern "C" void juvenal_capture_web_status(char *out, size_t size)
     const bool wifi = s_wifi_events &&
                       ((xEventGroupGetBits(s_wifi_events) & WIFI_READY_BIT) != 0);
     const unsigned sequence = s_post_sequence.load(std::memory_order_acquire);
+    const int button_level = s_button_ready.load(std::memory_order_acquire) ? gpio_get_level(BUTTON_GPIO) : -1;
     const bool posting = s_post_in_progress.load(std::memory_order_acquire);
     const char *result = posting ? "sending" : (sequence == 0 ? "none" :
                          (s_last_post_ok.load() ? "success" : "failed"));
     std::snprintf(out, size,
         "{\"phase\":\"%s\",\"seconds\":%.2f,\"capture_mode\":\"%s\","
         "\"samples\":%u,\"wav_bytes\":%u,\"rms\":%d,\"wifi_connected\":%s,"
+        "\"button_level\":%d,\"button_presses\":%u,"
         "\"post_in_progress\":%s,\"last_post_sequence\":%u,"
         "\"last_post_result\":\"%s\",\"last_http_status\":%d,"
         "\"last_post_ms\":%lld,\"last_post_bytes\":%u,"
         "\"last_post_error\":\"%s\"}",
         name, static_cast<double>(count) / SAMPLE_RATE,
-        is_manual ? "manual" : ((p == Phase::IDLE || notification) ? "none" : "wake"),
+        is_manual ? "manual" : ((p == Phase::IDLE || notification || paused) ? "none" : "wake"),
         static_cast<unsigned>(count),
         static_cast<unsigned>(count ? WAV_HEADER_BYTES + count * 2 : 0),
         s_last_rms.load(std::memory_order_relaxed), wifi ? "true" : "false",
+        button_level, s_button_presses.load(std::memory_order_relaxed),
         posting ? "true" : "false", sequence, result,
         s_last_http_status.load(),
         static_cast<long long>(s_last_post_ms.load()),
@@ -647,10 +749,27 @@ static bool boot_check(esp_err_t result, const char *stage)
     return false;
 }
 
+static bool init_button()
+{
+    if (!JUVENAL_BUTTON_ENABLED) return false;
+    gpio_config_t button_config{};
+    button_config.pin_bit_mask = 1ULL << BUTTON_GPIO;
+    button_config.mode = GPIO_MODE_INPUT;
+    button_config.pull_up_en = GPIO_PULLUP_ENABLE;
+    const esp_err_t result = gpio_config(&button_config);
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "Botao: GPIO%d indisponivel: %s", static_cast<int>(BUTTON_GPIO), esp_err_to_name(result));
+        return false;
+    }
+    ESP_LOGI(TAG, "Botao: GPIO%d pronto, nivel inicial=%d (0=pressionado, 1=solto)",
+             static_cast<int>(BUTTON_GPIO), gpio_get_level(BUTTON_GPIO));
+    return true;
+}
+
 extern "C" void app_main(void)
 {
     // O LED existe antes da tela, rede, NVS e captura.
-    if (!boot_check(juvenal_led_init(), "LED/RMT")) return;
+    if (!boot_check(juvenal_led_init(JUVENAL_EXTERNAL_RGB_ENABLED), "LED/RMT")) return;
     ESP_LOGI(TAG, "Juvenal integrado: wake -> WS v1; WAV/POST manual preservado");
     // Nunca apagar NVS automaticamente.
     if (!boot_check(nvs_flash_init(), "NVS") ||
@@ -663,10 +782,11 @@ extern "C" void app_main(void)
     if (JUVENAL_AUTO_TRANSPORT_WS &&
         !boot_check(juvenal_ws_configured() ? ESP_OK : ESP_ERR_INVALID_ARG, "configuracao WS")) return;
     if (!boot_check(juvenal_ws_init(reinterpret_cast<int16_t *>(s_wav + WAV_HEADER_BYTES),
-        MAX_SAMPLES, [](bool success) {
-            s_wake.resume();
+         MAX_SAMPLES, [](bool success, bool finished_by_button) {
+             if (!s_pause_requested.load(std::memory_order_acquire)) s_wake.resume();
+             juvenal_face_event(finished_by_button && success ? JUVENAL_FACE_IDLE :
+                                success ? JUVENAL_FACE_SUCCESS : JUVENAL_FACE_ERROR);
             s_phase.store(Phase::IDLE, std::memory_order_release);
-            juvenal_face_event(success ? JUVENAL_FACE_SUCCESS : JUVENAL_FACE_ERROR);
         }), "worker WS")) return;
     if (!boot_check(juvenal_face_neutral_init(), "GC9A01/LVGL")) return;
     if (JUVENAL_SPEAKER_ENABLED && !boot_check(juvenal_speaker_init(), "I2S TX")) return;
@@ -709,7 +829,11 @@ extern "C" void app_main(void)
             const Phase phase = s_phase.load(std::memory_order_acquire);
             switch (phase) {
                 case Phase::IDLE:
-                    return {"idle", s_runtime_ready.load(std::memory_order_acquire)};
+                    return {"idle", s_runtime_ready.load(std::memory_order_acquire) &&
+                                    !s_pause_requested.load(std::memory_order_acquire)};
+                case Phase::PAUSED:
+                case Phase::RESUMING:
+                    return {"idle", false};
                 case Phase::AUTO_PREPARING:
                 case Phase::WS_ACTIVE:
                     return {"voice", false};
@@ -724,7 +848,7 @@ extern "C" void app_main(void)
         },
         []() {
             Phase idle = Phase::IDLE;
-            if (!s_runtime_ready.load(std::memory_order_acquire) ||
+            if (!s_runtime_ready.load(std::memory_order_acquire) || s_pause_requested.load(std::memory_order_acquire) ||
                 !s_phase.compare_exchange_strong(idle, Phase::NOTIFICATION_PREPARING,
                                                  std::memory_order_acq_rel)) return false;
             s_wake.pause();
@@ -738,6 +862,9 @@ extern "C" void app_main(void)
             s_phase.store(Phase::IDLE, std::memory_order_release);
         });
 
+    const bool button_ready = init_button();
+    s_button_ready.store(button_ready, std::memory_order_release);
+    Button button;
     const int64_t started = esp_timer_get_time();
     bool fatal = false, announced = false, audio_started = false;
     // Monitor leve; task de LED independente mantem o pisca mesmo em falha de LCD/rede.
@@ -771,17 +898,35 @@ extern "C" void app_main(void)
                 juvenal_led_set_state(JUVENAL_LED_BOOT_OK);
             } else if (state == JUVENAL_LED_NORMAL) {
                 s_runtime_ready.store(true, std::memory_order_release);
-                if (!announced) { ESP_LOGI(TAG, "Aguardando a palavra-chave Juvenal"); announced = true; }
+                if (!announced) {
+                    if (button_ready) {
+                        ESP_LOGI(TAG, "Aguardando a palavra-chave Juvenal; botao GPIO%d=%d",
+                                 static_cast<int>(BUTTON_GPIO), gpio_get_level(BUTTON_GPIO));
+                    } else {
+                        ESP_LOGI(TAG, "Aguardando a palavra-chave Juvenal");
+                    }
+                    announced = true;
+                }
             }
         }
         // Reservar o estado impede uma nova wake/captura durante escrita na flash.
-        Phase idle = Phase::IDLE;
-        if (juvenal_web_settings_pending() &&
-            s_phase.compare_exchange_strong(idle, Phase::SETTINGS_SAVING, std::memory_order_acq_rel)) {
-            juvenal_web_flush_settings();
-            s_phase.store(Phase::IDLE, std::memory_order_release);
+        if (juvenal_web_settings_pending()) {
+            Phase idle = Phase::IDLE;
+            if (s_phase.load(std::memory_order_acquire) == Phase::PAUSED) {
+                juvenal_web_flush_settings();
+            } else if (s_phase.compare_exchange_strong(idle, Phase::SETTINGS_SAVING, std::memory_order_acq_rel)) {
+                juvenal_web_flush_settings();
+                s_phase.store(Phase::IDLE, std::memory_order_release);
+            }
         }
         juvenal_events_start_if_enabled();
-        vTaskDelay(pdMS_TO_TICKS(200));
+        if (button_ready) {
+            for (unsigned sample = 0; sample < 10; ++sample) {
+                poll_button(button);
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
     }
 }

@@ -24,7 +24,17 @@ Amarelo em espera, três verdes na wake, azul em transmissão/processamento. Fac
 
 O servidor manda input.stop ao detectar silêncio. input.end traz reason e total_samples efetivamente enviados. Eventos transcript/assistant.response são apenas prévias para visualização, sem segunda ação ou reprodução.
 
-A entrega de cada turno aguarda HTTP em endpoint, player em local ou output.end/playback.finished em esp32. Em sucesso, outra session.ready abre a próxima escuta na mesma conexão; session.end só por inatividade do servidor, despedida ou falha. Erros e quedas cancelam buffers/socket e não repetem ação/resposta. Nova wake cria nova conexão; contexto no servidor é associado à identidade autenticada, respeitando TTL e limites.
+A entrega de cada turno aguarda HTTP em endpoint, player em local ou output.end/playback.finished em esp32. Em sucesso, outra session.ready abre a próxima escuta na mesma conexão. Inatividade, despedida, encerramento pelo botão ou falha terminam a sessão. Erros e quedas liberam buffers e socket. Nova ativação cria uma conexão, e o contexto fica associado à identidade autenticada, respeitando TTL e limites.
+
+### Ativação e encerramento pelo botão
+
+O push button é opcional e usa o `GPIO1`. Um toque curto em espera envia `session.start` com `activation: "button"`. O servidor inicia a saudação pelo playback PCM. O firmware abre a primeira escuta após confirmar `playback.finished` e receber o próximo `session.ready`. A saudação requer TTS compatível com PCM e reprodução disponível no ESP32.
+
+Durante a sessão, o toque curto envia `session.finish`. Em escuta, o servidor descarta a captura parcial. Se a captura já foi encerrada, ele conclui o turno, incluindo o playback, e envia `session.end`. Um toque longo solicita o mesmo encerramento, seguido da pausa local. O retorno da pausa requer outro toque de 3 segundos. A palavra de ativação usa o `session.start` padrão.
+
+Valide no Juvenal Server de desenvolvimento e atualize a instalação de produção pelo repositório após o aceite. O [guia de hardware](02-hardware-e-ligacoes.md#acessórios-opcionais) descreve a montagem e como liberar os GPIOs reservados para os acessórios.
+
+O usuário confirmou no Windows a saudação, a entrada em escuta e o encerramento pelo botão durante a escuta. Para conferir uma montagem sem os acessórios, desligue a placa, desconecte apenas o botão e o RGB externo, ligue a placa e chame “Juvenal”. Observe o LED integrado, faça uma pergunta e verifique a resposta e o retorno à espera. Na montagem completa, confira também a pausa solicitada enquanto o aparelho já está falando.
 
 ## Diagnóstico WAV preservado
 

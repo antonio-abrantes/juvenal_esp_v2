@@ -7,6 +7,7 @@
 - **GC9A01:** display SPI da face LVGL; pinagem preservada abaixo.
 - **MAX98357A + alto-falante:** conectados e funcionais em teste isolado no ESP-IDF5.4.4, conforme evidência do usuário em 13/11/2026. Alimentação USB5V com GND comum; resposta do assistente ainda não validada.
 - Cabo USB de dados para programação e monitor serial. A placa de referência enumerou como **CH343 USB-Enhanced-SERIAL**.
+- **Acessórios opcionais:** push button momentâneo e módulo LED RGB de cátodo comum.
 
 **Atualização da montagem:** MAX98357A validado com som real no projeto separado juvenal_audio_teste. Não repetir diagnóstico Arduino/5VIN nem confundir essa evidência com playback integrado por WS. O teste temporário substituiu o firmware na placa, não os arquivos deste projeto.
 
@@ -33,8 +34,18 @@
 | GC9A01, SPI | SCLK14, MOSI13, DC9, CS8, RST7 |
 | LED WS2812 | GPIO48 |
 | MAX98357A, TX I2S_NUM_1 | BCLK15, LRC/WS16, DIN17 |
+| Push button opcional | GPIO1 e GND |
+| LED RGB externo opcional | R no GPIO5, G no GPIO6, B no GPIO21 e GND comum |
 
 A pinagem nova não conflita com os sinais anteriores. RX continua sob controle exclusivo do MicroWakeWord, compartilhado via subscribe; o driver TX separado não cria outro capturador nem usa GPIO18.
+
+### Acessórios opcionais
+
+**Push button.** Ligue o par de terminais que fecha ao apertar entre **GPIO1** e **GND**. No botão de quatro pernas, confirme com o multímetro o par normalmente aberto com o aparelho desligado. Em uma placa com pinagem DevKitC-1, o pino marcado `1` fica entre `RX` e `2`. O pull-up interno mantém a entrada em nível alto quando o contato está aberto. [Esquema de ligação](ligacao-push-button-juvenal.png)
+
+**LED RGB externo.** Conecte o módulo de cátodo comum conforme a tabela. No módulo com resistores integrados, use os resistores da placa do LED. Para um LED avulso, monte um resistor em série com cada cor. Os dois LEDs compartilham as cores e piscadas, e o externo usa ajuste próprio de brilho por PWM.
+
+Os dois itens podem ser desconectados com a alimentação desligada. Se o Juvenal já estiver em pausa, reiniciar a placa restaura a espera pela palavra de ativação. Para deixar os GPIOs livres na configuração compilada, use `JUVENAL_BUTTON_ENABLED=false` e/ou `JUVENAL_EXTERNAL_RGB_ENABLED=false` em `main/juvenal_secrets.h`.
 
 ## MAX98357A — fiação física validada
 
