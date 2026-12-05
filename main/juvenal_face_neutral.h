@@ -22,6 +22,8 @@ esp_err_t juvenal_face_neutral_init(void);
 /* Seguro chamar de outra task: apenas publica o evento atomico.
    Nunca chama API LVGL nem escreve no LED diretamente. */
 void juvenal_face_event(juvenal_face_event_t event);
+/* Mantem o rosto dormindo enquanto a pausa do botao estiver ativa. */
+void juvenal_face_set_paused(bool paused);
 /* Seguro chamar da task I2S para despertar apenas quando dormindo. */
 bool juvenal_face_is_sleeping(void);
 #define JUVENAL_FACE_SLEEP_TIMEOUT_MAX_SECONDS 86400U

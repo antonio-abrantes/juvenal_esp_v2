@@ -585,6 +585,7 @@ static void poll_button(Button &button)
     if (!s_pause_requested.load(std::memory_order_acquire)) return;
     Phase phase = s_phase.load(std::memory_order_acquire);
     if (phase == Phase::RESUMING && !juvenal_led_pause_transition_active()) {
+        juvenal_face_set_paused(false);
         s_wake.resume();
         s_pause_requested.store(false, std::memory_order_release);
         s_phase.store(Phase::IDLE, std::memory_order_release);
@@ -594,7 +595,7 @@ static void poll_button(Button &button)
     } else if (phase == Phase::IDLE &&
                s_phase.compare_exchange_strong(phase, Phase::PAUSED, std::memory_order_acq_rel)) {
         s_wake.pause();
-        juvenal_face_event(JUVENAL_FACE_IDLE);
+        juvenal_face_set_paused(true);
         juvenal_led_set_paused(true);
         ESP_LOGI(TAG, "Pausa ativada");
     }
